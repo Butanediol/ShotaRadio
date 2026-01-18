@@ -1,0 +1,269 @@
+/**
+ * @file shotaradio-cli.c
+ * @brief Command-line interface for ShotaRadio
+ *
+ * Usage:
+ *   shotaradio-cli [options] <music-dir>
+ *
+ * Options:
+ *   -w, --width <n>       Video width (default: 1920)
+ *   -h, --height <n>      Video height (default: 1080)
+ *   -r, --fps <n>         Frames per second (default: 30)
+ *   -f, --font <path>     Path to TTF font file (required)
+ *   -s, --shuffle         Enable shuffle mode
+ *   -l, --loop            Enable repeat/loop mode
+ *   -b, --bars <n>        Number of spectrum bars (default: 64)
+ *   -v, --verbose         Enable verbose logging
+ *       --version         Print version and exit
+ *       --help            Print this help and exit
+ *
+ * Output is raw YUV420p + PCM audio in NUT container to stdout.
+ * Pipe to ffmpeg for encoding:
+ *
+ *   shotaradio-cli -f font.ttf ./music | ffmpeg -f nut -i - -c:v libx264 -c:a aac out.mp4
+ */
+
+#include <shotaradio/shotaradio.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <getopt.h>
+#include <unistd.h>
+
+/* Global radio instance for signal handler */
+static SRRadio *g_radio = NULL;
+
+static void signal_handler(int sig) {
+    (void)sig;
+    if (g_radio) {
+        sr_radio_stop(g_radio);
+    }
+}
+
+static void print_usage(const char *progname) {
+    fprintf(stderr,
+        "Usage: %s [options] <music-dir>\n"
+        "\n"
+        "Generate video stream from audio files with visualizations.\n"
+        "Output: NUT container (raw YUV420p + PCM float) to stdout.\n"
+        "\n"
+        "Options:\n"
+        "  -w, --width <n>       Video width (default: 1920)\n"
+        "  -h, --height <n>      Video height (default: 1080)\n"
+        "  -r, --fps <n>         Frames per second (default: 30)\n"
+        "  -f, --font <path>     Path to TTF font file (required)\n"
+        "  -s, --shuffle         Enable shuffle mode\n"
+        "  -l, --loop            Enable repeat/loop mode\n"
+        "  -b, --bars <n>        Number of spectrum bars (default: 64)\n"
+        "  -v, --verbose         Enable verbose logging\n"
+        "      --version         Print version and exit\n"
+        "      --help            Print this help and exit\n"
+        "\n"
+        "Examples:\n"
+        "  # Generate video file\n"
+        "  %s -f /usr/share/fonts/TTF/OpenSans-Regular.ttf ./music | \\\n"
+        "    ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4\n"
+        "\n"
+        "  # Stream to YouTube\n"
+        "  %s -f font.ttf -s -l ./music | \\\n"
+        "    ffmpeg -f nut -i - -c:v libx264 -preset fast -c:a aac \\\n"
+        "    -f flv rtmp://a.rtmp.youtube.com/live2/YOUR_KEY\n"
+        "\n"
+        "  # Preview with mpv\n"
+        "  %s -f font.ttf ./music | mpv -\n"
+        "\n",
+        progname, progname, progname, progname
+    );
+}
+
+static void print_version(void) {
+    printf("shotaradio-cli version %s\n", sr_version());
+}
+
+static void on_track_change(void *user_data, const SRTrackInfo *info) {
+    (void)user_data;
+    fprintf(stderr, "[shotaradio] Now playing: %s - %s\n", info->artist, info->title);
+}
+
+int main(int argc, char *argv[]) {
+    /* Parse options */
+    int width = 1920;
+    int height = 1080;
+    int fps = 30;
+    const char *font_path = NULL;
+    bool shuffle = false;
+    bool loop = false;
+    int bars = 64;
+    bool verbose = false;
+
+    static struct option long_options[] = {
+        {"width",   required_argument, NULL, 'w'},
+        {"height",  required_argument, NULL, 'H'},
+        {"fps",     required_argument, NULL, 'r'},
+        {"font",    required_argument, NULL, 'f'},
+        {"shuffle", no_argument,       NULL, 's'},
+        {"loop",    no_argument,       NULL, 'l'},
+        {"bars",    required_argument, NULL, 'b'},
+        {"verbose", no_argument,       NULL, 'v'},
+        {"version", no_argument,       NULL, 'V'},
+        {"help",    no_argument,       NULL, '?'},
+        {NULL,      0,                 NULL, 0}
+    };
+
+    int opt;
+    while ((opt = getopt_long(argc, argv, "w:H:r:f:slb:v", long_options, NULL)) != -1) {
+        switch (opt) {
+            case 'w':
+                width = atoi(optarg);
+                break;
+            case 'H':
+                height = atoi(optarg);
+                break;
+            case 'r':
+                fps = atoi(optarg);
+                break;
+            case 'f':
+                font_path = optarg;
+                break;
+            case 's':
+                shuffle = true;
+                break;
+            case 'l':
+                loop = true;
+                break;
+            case 'b':
+                bars = atoi(optarg);
+                break;
+            case 'v':
+                verbose = true;
+                break;
+            case 'V':
+                print_version();
+                return 0;
+            case '?':
+            default:
+                print_usage(argv[0]);
+                return (opt == '?') ? 0 : 1;
+        }
+    }
+
+    /* Check for music directory argument */
+    if (optind >= argc) {
+        fprintf(stderr, "Error: Music directory required\n\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+    const char *music_dir = argv[optind];
+
+    /* Check for font path */
+    if (!font_path) {
+        /* Try common font locations */
+        static const char *common_fonts[] = {
+            "/usr/share/fonts/TTF/OpenSans-Regular.ttf",
+            "/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            NULL
+        };
+
+        for (const char **f = common_fonts; *f; f++) {
+            if (access(*f, R_OK) == 0) {
+                font_path = *f;
+                if (verbose) {
+                    fprintf(stderr, "[shotaradio] Using font: %s\n", font_path);
+                }
+                break;
+            }
+        }
+
+        if (!font_path) {
+            fprintf(stderr, "Error: No font specified and no common fonts found.\n");
+            fprintf(stderr, "Please specify a font with -f/--font option.\n");
+            return 1;
+        }
+    }
+
+    /* Validate dimensions */
+    if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
+        fprintf(stderr, "Error: Invalid video dimensions (must be positive even numbers)\n");
+        return 1;
+    }
+
+    if (fps <= 0 || fps > 120) {
+        fprintf(stderr, "Error: Invalid FPS (must be 1-120)\n");
+        return 1;
+    }
+
+    /* Check if stdout is a terminal */
+    if (isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "Error: Output is a terminal. Pipe to ffmpeg or redirect to a file.\n");
+        fprintf(stderr, "Example: %s -f font.ttf ./music | ffmpeg -f nut -i - output.mp4\n", argv[0]);
+        return 1;
+    }
+
+    /* Create config */
+    SRConfig config = sr_config_default();
+    config.video_width = width;
+    config.video_height = height;
+    config.video_fps = fps;
+    config.font_path = font_path;
+    config.spectrum_bars = bars;
+    config.layout = sr_layout_default(width, height);
+
+    /* Create radio */
+    SRRadio *radio = sr_radio_create(&config);
+    if (!radio) {
+        fprintf(stderr, "Error: Failed to create radio: %s\n", sr_get_last_error());
+        return 1;
+    }
+
+    /* Set up signal handler */
+    g_radio = radio;
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    signal(SIGPIPE, SIG_IGN);  /* Ignore broken pipe */
+
+    /* Set callbacks */
+    sr_radio_on_track_change(radio, on_track_change, NULL);
+
+    /* Add tracks */
+    int track_count = sr_radio_add_directory(radio, music_dir, true);
+    if (track_count <= 0) {
+        fprintf(stderr, "Error: No audio files found in %s\n", music_dir);
+        sr_radio_destroy(radio);
+        return 1;
+    }
+
+    fprintf(stderr, "[shotaradio] Found %d tracks in %s\n", track_count, music_dir);
+
+    /* Set playback options */
+    sr_radio_set_shuffle(radio, shuffle);
+    sr_radio_set_repeat(radio, loop);
+
+    if (shuffle) {
+        fprintf(stderr, "[shotaradio] Shuffle enabled\n");
+    }
+    if (loop) {
+        fprintf(stderr, "[shotaradio] Loop enabled\n");
+    }
+
+    fprintf(stderr, "[shotaradio] Starting stream (%dx%d @ %d fps)...\n", width, height, fps);
+    fprintf(stderr, "[shotaradio] Press Ctrl+C to stop\n");
+
+    /* Run */
+    SRError err = sr_radio_run(radio);
+    if (err != SR_OK) {
+        fprintf(stderr, "Error: %s\n", sr_get_last_error());
+    }
+
+    /* Cleanup */
+    sr_radio_destroy(radio);
+    g_radio = NULL;
+
+    fprintf(stderr, "[shotaradio] Done\n");
+
+    return (err == SR_OK) ? 0 : 1;
+}

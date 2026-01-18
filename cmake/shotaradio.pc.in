@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: shotaradio
+Description: Audio-to-video stream generator library
+Version: @PROJECT_VERSION@
+Requires: libavcodec libavformat libavutil libswresample libswscale fftw3
+Libs: -L${libdir} -lshotaradio
+Cflags: -I${includedir}

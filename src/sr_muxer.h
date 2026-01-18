@@ -1,0 +1,102 @@
+/**
+ * @file sr_muxer.h
+ * @brief NUT container muxing to stdout/fd
+ */
+
+#ifndef SR_MUXER_H
+#define SR_MUXER_H
+
+#include <shotaradio/shotaradio.h>
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+/* ===== Muxer ===== */
+
+typedef struct SRMuxer {
+    AVFormatContext *fmt_ctx;
+    AVStream *video_stream;
+    AVStream *audio_stream;
+
+    /* Video frame (YUV420p) */
+    AVFrame *video_frame;
+    int video_width;
+    int video_height;
+    int video_fps;
+    int64_t video_pts;
+
+    /* Audio frame (float planar) */
+    AVFrame *audio_frame;
+    int audio_sample_rate;
+    int audio_channels;
+    int audio_frame_size;
+    int64_t audio_pts;
+
+    /* Packet for writing */
+    AVPacket *packet;
+
+    /* Output file descriptor */
+    int output_fd;
+
+    /* State */
+    bool header_written;
+} SRMuxer;
+
+/**
+ * Create a new muxer.
+ *
+ * @param video_width Video frame width
+ * @param video_height Video frame height
+ * @param video_fps Video frames per second
+ * @param audio_sample_rate Audio sample rate
+ * @param audio_channels Audio channel count
+ * @param output_fd Output file descriptor (e.g., 1 for stdout)
+ * @return New muxer, or NULL on error
+ */
+SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
+                         int audio_sample_rate, int audio_channels,
+                         int output_fd);
+
+/**
+ * Destroy a muxer.
+ *
+ * @param muxer Muxer to destroy (safe to pass NULL)
+ */
+void sr_muxer_destroy(SRMuxer *muxer);
+
+/**
+ * Write a video frame.
+ *
+ * @param muxer Muxer instance
+ * @param y Y plane data
+ * @param u U plane data
+ * @param v V plane data
+ * @param stride_y Y plane stride
+ * @param stride_uv U/V plane stride
+ * @return SR_OK on success, error code on failure
+ */
+SRError sr_muxer_write_video(SRMuxer *muxer,
+                             const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                             int stride_y, int stride_uv);
+
+/**
+ * Write audio samples.
+ *
+ * @param muxer Muxer instance
+ * @param samples Interleaved float samples
+ * @param num_frames Number of frames (sample count / channels)
+ * @return SR_OK on success, error code on failure
+ */
+SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frames);
+
+/**
+ * Flush any remaining data and write trailer.
+ *
+ * @param muxer Muxer instance
+ * @return SR_OK on success, error code on failure
+ */
+SRError sr_muxer_flush(SRMuxer *muxer);
+
+#endif /* SR_MUXER_H */

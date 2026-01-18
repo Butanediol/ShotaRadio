@@ -1,0 +1,524 @@
+/**
+ * @file shotaradio.c
+ * @brief Main integration - ties all modules together
+ */
+
+#include <shotaradio/shotaradio.h>
+#include "sr_utils.h"
+#include "sr_audio.h"
+#include "sr_fft.h"
+#include "sr_render.h"
+#include "sr_muxer.h"
+#include "sr_playlist.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+
+/* ===== Internal Radio Structure ===== */
+
+struct SRRadio {
+    SRConfig config;
+
+    /* Modules */
+    SRAudioDecoder *audio;
+    SRSpectrum *spectrum;
+    SRRenderer *renderer;
+    SRMuxer *muxer;
+    SRPlaylist *playlist;
+
+    /* State */
+    volatile sig_atomic_t running;
+    volatile sig_atomic_t skip_track;
+
+    /* Current track info (copy for thread safety) */
+    SRTrackInfo current_track;
+
+    /* Audio buffer for one video frame */
+    float *audio_buffer;
+    int audio_buffer_size;
+
+    /* Callbacks */
+    SRTrackChangeCallback track_change_cb;
+    void *track_change_data;
+    SRErrorCallback error_cb;
+    void *error_data;
+
+    /* Error message */
+    char error_message[1024];
+};
+
+/* ===== Default Configuration ===== */
+
+SRLayout sr_layout_default(int width, int height) {
+    SRLayout layout = {0};
+
+    /* Cover art: left side, vertically centered */
+    layout.cover_size = height / 2;
+    layout.cover_x = width / 10;
+    layout.cover_y = (height - layout.cover_size) / 2;
+
+    /* Title: right of cover, upper portion */
+    layout.title_x = layout.cover_x + layout.cover_size + width / 20;
+    layout.title_y = layout.cover_y + height / 20;
+    layout.title_font_size = height / 15.0f;
+
+    /* Artist: below title */
+    layout.artist_x = layout.title_x;
+    layout.artist_y = layout.title_y + (int)(layout.title_font_size * 1.5f);
+    layout.artist_font_size = height / 22.0f;
+
+    /* Spectrum: bottom of screen */
+    layout.spectrum_x = width / 10;
+    layout.spectrum_y = height - height / 5;
+    layout.spectrum_width = width * 8 / 10;
+    layout.spectrum_height = height / 8;
+
+    return layout;
+}
+
+SRColors sr_colors_default(void) {
+    SRColors colors = {0};
+
+    colors.background = 0xFF1a1a2e;    /* Dark blue-ish */
+    colors.text = 0xFFe0e0e0;          /* Light gray */
+    colors.spectrum = 0xFF4a9eff;       /* Blue */
+    colors.spectrum_peak = 0xFFff6b6b;  /* Red-ish */
+
+    return colors;
+}
+
+SRConfig sr_config_default(void) {
+    SRConfig config = {0};
+
+    config.video_width = 1920;
+    config.video_height = 1080;
+    config.video_fps = 30;
+
+    config.audio_sample_rate = 48000;
+    config.audio_channels = 2;
+
+    config.fft_size = 2048;
+    config.spectrum_bars = 64;
+    config.spectrum_smoothing = 0.7f;
+
+    config.font_path = NULL;  /* Must be set by user */
+
+    config.layout = sr_layout_default(1920, 1080);
+    config.colors = sr_colors_default();
+
+    config.output_fd = STDOUT_FILENO;
+
+    return config;
+}
+
+/* ===== Lifecycle Functions ===== */
+
+SRRadio *sr_radio_create(const SRConfig *config) {
+    if (!config) {
+        sr_set_error("Config is required");
+        return NULL;
+    }
+
+    if (!config->font_path) {
+        sr_set_error("font_path must be set in config");
+        return NULL;
+    }
+
+    SRRadio *radio = calloc(1, sizeof(SRRadio));
+    if (!radio) {
+        sr_set_error("Failed to allocate radio");
+        return NULL;
+    }
+
+    /* Copy config */
+    radio->config = *config;
+    if (config->font_path) {
+        radio->config.font_path = strdup(config->font_path);
+    }
+
+    /* Create audio decoder */
+    radio->audio = sr_audio_decoder_create(
+        config->audio_sample_rate,
+        config->audio_channels
+    );
+    if (!radio->audio) {
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+
+    /* Create spectrum analyzer */
+    radio->spectrum = sr_spectrum_create(
+        config->fft_size,
+        config->spectrum_bars,
+        config->audio_sample_rate
+    );
+    if (!radio->spectrum) {
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+    sr_spectrum_set_smoothing(radio->spectrum, config->spectrum_smoothing);
+
+    /* Create renderer */
+    radio->renderer = sr_renderer_create(
+        config->video_width, config->video_height,
+        &config->layout, &config->colors,
+        config->font_path
+    );
+    if (!radio->renderer) {
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+
+    /* Create muxer */
+    radio->muxer = sr_muxer_create(
+        config->video_width, config->video_height, config->video_fps,
+        config->audio_sample_rate, config->audio_channels,
+        config->output_fd
+    );
+    if (!radio->muxer) {
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+
+    /* Create playlist */
+    radio->playlist = sr_playlist_create();
+    if (!radio->playlist) {
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+
+    /* Allocate audio buffer (samples per video frame) */
+    radio->audio_buffer_size = config->audio_sample_rate / config->video_fps * config->audio_channels;
+    radio->audio_buffer = malloc(radio->audio_buffer_size * sizeof(float));
+    if (!radio->audio_buffer) {
+        sr_set_error("Failed to allocate audio buffer");
+        sr_radio_destroy(radio);
+        return NULL;
+    }
+
+    SR_LOG_INFO("Created radio: %dx%d@%dfps",
+                config->video_width, config->video_height, config->video_fps);
+
+    return radio;
+}
+
+void sr_radio_destroy(SRRadio *radio) {
+    if (!radio) return;
+
+    sr_audio_decoder_destroy(radio->audio);
+    sr_spectrum_destroy(radio->spectrum);
+    sr_renderer_destroy(radio->renderer);
+    sr_muxer_destroy(radio->muxer);
+    sr_playlist_destroy(radio->playlist);
+
+    free(radio->audio_buffer);
+    free((void *)radio->config.font_path);
+
+    /* Free cover data in current_track if we copied it */
+    if (radio->current_track.cover_data) {
+        free(radio->current_track.cover_data);
+    }
+
+    free(radio);
+}
+
+/* ===== Playlist Management ===== */
+
+SRError sr_radio_add_track(SRRadio *radio, const char *filepath) {
+    if (!radio || !filepath) {
+        return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid radio or filepath");
+    }
+
+    if (sr_playlist_add(radio->playlist, filepath) != 0) {
+        return sr_set_error_code(SR_ERROR_FILE_NOT_FOUND, "Failed to add track");
+    }
+
+    return SR_OK;
+}
+
+int sr_radio_add_directory(SRRadio *radio, const char *dirpath, bool recursive) {
+    if (!radio || !dirpath) {
+        sr_set_error("Invalid radio or dirpath");
+        return -1;
+    }
+
+    return sr_playlist_add_directory(radio->playlist, dirpath, recursive);
+}
+
+void sr_radio_clear_playlist(SRRadio *radio) {
+    if (!radio) return;
+    sr_playlist_clear(radio->playlist);
+}
+
+int sr_radio_get_track_count(SRRadio *radio) {
+    if (!radio) return 0;
+    return sr_playlist_count(radio->playlist);
+}
+
+void sr_radio_set_shuffle(SRRadio *radio, bool shuffle) {
+    if (!radio) return;
+    sr_playlist_set_shuffle(radio->playlist, shuffle);
+}
+
+void sr_radio_set_repeat(SRRadio *radio, bool repeat) {
+    if (!radio) return;
+    sr_playlist_set_repeat(radio->playlist, repeat);
+}
+
+/* ===== Output Configuration ===== */
+
+SRError sr_radio_set_output_fd(SRRadio *radio, int fd) {
+    if (!radio) {
+        return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid radio");
+    }
+
+    if (radio->running) {
+        return sr_set_error_code(SR_ERROR_ALREADY_RUNNING, "Cannot change output while running");
+    }
+
+    /* Recreate muxer with new fd */
+    sr_muxer_destroy(radio->muxer);
+    radio->muxer = sr_muxer_create(
+        radio->config.video_width, radio->config.video_height, radio->config.video_fps,
+        radio->config.audio_sample_rate, radio->config.audio_channels,
+        fd
+    );
+
+    if (!radio->muxer) {
+        return SR_ERROR_MUXER_INIT;
+    }
+
+    radio->config.output_fd = fd;
+    return SR_OK;
+}
+
+/* ===== Internal: Load Track ===== */
+
+static bool load_next_track(SRRadio *radio) {
+    const char *filepath;
+
+    if (radio->current_track.title[0] == '\0') {
+        /* First track */
+        filepath = sr_playlist_current(radio->playlist);
+    } else {
+        filepath = sr_playlist_next(radio->playlist);
+    }
+
+    if (!filepath) {
+        return false;  /* No more tracks */
+    }
+
+    SRError err = sr_audio_decoder_open(radio->audio, filepath);
+    if (err != SR_OK) {
+        SR_LOG_ERROR("Failed to open track: %s", filepath);
+        /* Try next track */
+        return load_next_track(radio);
+    }
+
+    /* Get track info */
+    const SRTrackInfo *info = sr_audio_decoder_get_track_info(radio->audio);
+
+    /* Copy to radio's current track */
+    memset(&radio->current_track, 0, sizeof(radio->current_track));
+    sr_strlcpy(radio->current_track.title, info->title, sizeof(radio->current_track.title));
+    sr_strlcpy(radio->current_track.artist, info->artist, sizeof(radio->current_track.artist));
+    sr_strlcpy(radio->current_track.album, info->album, sizeof(radio->current_track.album));
+    radio->current_track.duration_ms = info->duration_ms;
+    /* Note: cover_data pointer is borrowed from decoder, don't free */
+    radio->current_track.cover_data = info->cover_data;
+    radio->current_track.cover_width = info->cover_width;
+    radio->current_track.cover_height = info->cover_height;
+
+    /* Update renderer with new track */
+    sr_renderer_set_track(radio->renderer, info);
+
+    /* Reset spectrum */
+    sr_spectrum_reset(radio->spectrum);
+
+    /* Invoke callback */
+    if (radio->track_change_cb) {
+        radio->track_change_cb(radio->track_change_data, info);
+    }
+
+    SR_LOG_INFO("Now playing: %s - %s", info->artist, info->title);
+
+    return true;
+}
+
+/* ===== Playback Control ===== */
+
+SRError sr_radio_run(SRRadio *radio) {
+    if (!radio) {
+        return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid radio");
+    }
+
+    if (radio->running) {
+        return sr_set_error_code(SR_ERROR_ALREADY_RUNNING, "Radio is already running");
+    }
+
+    if (sr_playlist_count(radio->playlist) == 0) {
+        return sr_set_error_code(SR_ERROR_NO_TRACKS, "No tracks in playlist");
+    }
+
+    radio->running = 1;
+    radio->skip_track = 0;
+
+    /* Load first track */
+    if (!load_next_track(radio)) {
+        radio->running = 0;
+        return sr_set_error_code(SR_ERROR_NO_TRACKS, "Failed to load first track");
+    }
+
+    int samples_per_frame = radio->config.audio_sample_rate / radio->config.video_fps;
+
+    /* Main loop */
+    while (radio->running) {
+        /* Check for skip request */
+        if (radio->skip_track) {
+            radio->skip_track = 0;
+            sr_audio_decoder_close(radio->audio);
+            if (!load_next_track(radio)) {
+                break;
+            }
+        }
+
+        /* Read audio samples */
+        int frames_read = sr_audio_decoder_read(
+            radio->audio,
+            radio->audio_buffer,
+            samples_per_frame
+        );
+
+        if (frames_read <= 0 || sr_audio_decoder_eof(radio->audio)) {
+            /* Track ended, load next */
+            sr_audio_decoder_close(radio->audio);
+            if (!load_next_track(radio)) {
+                break;  /* No more tracks */
+            }
+
+            /* Read from new track */
+            frames_read = sr_audio_decoder_read(
+                radio->audio,
+                radio->audio_buffer,
+                samples_per_frame
+            );
+
+            if (frames_read <= 0) {
+                continue;  /* Try next track */
+            }
+        }
+
+        /* Pad with silence if not enough samples */
+        int total_samples = frames_read * radio->config.audio_channels;
+        if (total_samples < radio->audio_buffer_size) {
+            memset(radio->audio_buffer + total_samples, 0,
+                   (radio->audio_buffer_size - total_samples) * sizeof(float));
+            total_samples = radio->audio_buffer_size;
+        }
+
+        /* Analyze spectrum */
+        sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);
+
+        /* Render frame */
+        const float *bars = sr_spectrum_get_bars(radio->spectrum);
+        sr_renderer_draw_frame(radio->renderer, bars, radio->config.spectrum_bars);
+
+        /* Get YUV data */
+        uint8_t *y, *u, *v;
+        int stride_y, stride_uv;
+        sr_renderer_get_yuv(radio->renderer, &y, &u, &v, &stride_y, &stride_uv);
+
+        /* Write video frame */
+        SRError err = sr_muxer_write_video(radio->muxer, y, u, v, stride_y, stride_uv);
+        if (err != SR_OK) {
+            SR_LOG_ERROR("Failed to write video frame");
+            break;
+        }
+
+        /* Write audio samples */
+        err = sr_muxer_write_audio(radio->muxer, radio->audio_buffer, samples_per_frame);
+        if (err != SR_OK) {
+            SR_LOG_ERROR("Failed to write audio frame");
+            break;
+        }
+    }
+
+    /* Flush muxer */
+    sr_muxer_flush(radio->muxer);
+
+    radio->running = 0;
+    SR_LOG_INFO("Radio stopped");
+
+    return SR_OK;
+}
+
+void sr_radio_stop(SRRadio *radio) {
+    if (!radio) return;
+    radio->running = 0;
+}
+
+bool sr_radio_is_running(SRRadio *radio) {
+    if (!radio) return false;
+    return radio->running != 0;
+}
+
+void sr_radio_next_track(SRRadio *radio) {
+    if (!radio) return;
+    radio->skip_track = 1;
+}
+
+/* ===== Status and Information ===== */
+
+SRError sr_radio_get_current_track(SRRadio *radio, SRTrackInfo *info) {
+    if (!radio || !info) {
+        return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid radio or info");
+    }
+
+    if (radio->current_track.title[0] == '\0') {
+        return sr_set_error_code(SR_ERROR_NO_TRACKS, "No track playing");
+    }
+
+    /* Copy track info (without cover data - caller would need to free it) */
+    memcpy(info, &radio->current_track, sizeof(SRTrackInfo));
+    info->cover_data = NULL;  /* Don't expose internal pointer */
+
+    return SR_OK;
+}
+
+int64_t sr_radio_get_position(SRRadio *radio) {
+    if (!radio) return -1;
+    return sr_audio_decoder_get_position(radio->audio);
+}
+
+/* ===== Callbacks ===== */
+
+void sr_radio_on_track_change(SRRadio *radio, SRTrackChangeCallback callback, void *user_data) {
+    if (!radio) return;
+    radio->track_change_cb = callback;
+    radio->track_change_data = user_data;
+}
+
+void sr_radio_on_error(SRRadio *radio, SRErrorCallback callback, void *user_data) {
+    if (!radio) return;
+    radio->error_cb = callback;
+    radio->error_data = user_data;
+}
+
+/* ===== Version Information ===== */
+
+const char *sr_version(void) {
+    static char version[32];
+    snprintf(version, sizeof(version), "%d.%d.%d",
+             SHOTARADIO_VERSION_MAJOR,
+             SHOTARADIO_VERSION_MINOR,
+             SHOTARADIO_VERSION_PATCH);
+    return version;
+}
+
+void sr_version_info(int *major, int *minor, int *patch) {
+    if (major) *major = SHOTARADIO_VERSION_MAJOR;
+    if (minor) *minor = SHOTARADIO_VERSION_MINOR;
+    if (patch) *patch = SHOTARADIO_VERSION_PATCH;
+}
