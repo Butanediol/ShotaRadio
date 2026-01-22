@@ -41,6 +41,9 @@ static void compute_frequency_mapping(SRSpectrum *spectrum) {
 
     int max_bin = spectrum->fft_size / 2;
 
+    /* Track the last bin used to ensure no overlap */
+    int last_bin_end = 1;
+
     for (int bar = 0; bar < spectrum->num_bars; bar++) {
         /* Calculate frequency range for this bar (log-spaced) */
         float t0 = (float)bar / spectrum->num_bars;
@@ -49,18 +52,31 @@ static void compute_frequency_mapping(SRSpectrum *spectrum) {
         float freq_lo = powf(10.0f, log_min + t0 * log_range);
         float freq_hi = powf(10.0f, log_min + t1 * log_range);
 
-        /* Convert frequency to bin index */
-        int bin_lo = (int)(freq_lo * spectrum->fft_size / spectrum->sample_rate);
-        int bin_hi = (int)(freq_hi * spectrum->fft_size / spectrum->sample_rate);
+        /* Convert frequency to bin index with proper rounding */
+        int bin_lo = (int)roundf(freq_lo * spectrum->fft_size / spectrum->sample_rate);
+        int bin_hi = (int)roundf(freq_hi * spectrum->fft_size / spectrum->sample_rate);
+
+        /* Ensure bin_lo starts after the previous bar's range */
+        if (bin_lo < last_bin_end) {
+            bin_lo = last_bin_end;
+        }
+
+        /* Ensure each bar has at least one bin */
+        if (bin_hi <= bin_lo) {
+            bin_hi = bin_lo + 1;
+        }
 
         /* Clamp to valid range */
         if (bin_lo < 1) bin_lo = 1;
-        if (bin_hi < bin_lo + 1) bin_hi = bin_lo + 1;
         if (bin_hi > max_bin) bin_hi = max_bin;
         if (bin_lo >= max_bin) bin_lo = max_bin - 1;
+        if (bin_hi <= bin_lo) bin_hi = bin_lo + 1;
 
         spectrum->bar_bin_start[bar] = bin_lo;
         spectrum->bar_bin_end[bar] = bin_hi;
+
+        /* Update last_bin_end for next iteration */
+        last_bin_end = bin_hi;
     }
 }
 

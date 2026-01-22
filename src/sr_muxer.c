@@ -182,11 +182,13 @@ void sr_muxer_destroy(SRMuxer *muxer) {
     if (!muxer) return;
 
     if (muxer->fmt_ctx) {
-        if (muxer->header_written) {
-            av_write_trailer(muxer->fmt_ctx);
-        }
+        /* Trailer is now written in sr_muxer_flush(), not here */
+        /* This prevents double-free issues when the pipe is broken */
 
         if (muxer->fmt_ctx->pb) {
+            /* Flush any remaining buffered data */
+            avio_flush(muxer->fmt_ctx->pb);
+
             /* Free the fd pointer we allocated */
             if (muxer->fmt_ctx->pb->opaque) {
                 free(muxer->fmt_ctx->pb->opaque);
@@ -381,6 +383,16 @@ SRError sr_muxer_flush(SRMuxer *muxer) {
     if (ret < 0) {
         SR_LOG_WARN("Failed to flush muxer");
     }
+
+    /* Write trailer here to ensure it's only written once */
+    ret = av_write_trailer(muxer->fmt_ctx);
+    if (ret < 0) {
+        /* Ignore errors - pipe may be broken if FFmpeg exited */
+        SR_LOG_DEBUG("Failed to write trailer (pipe may be broken)");
+    }
+
+    /* Mark header as not written to prevent double trailer write */
+    muxer->header_written = false;
 
     return SR_OK;
 }
