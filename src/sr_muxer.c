@@ -328,6 +328,9 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
     muxer->audio_frame->nb_samples = num_frames;
     muxer->audio_frame->format = AV_SAMPLE_FMT_FLT;
     muxer->audio_frame->sample_rate = muxer->audio_sample_rate;
+
+    /* Uninit channel layout before copying to prevent memory leak */
+    av_channel_layout_uninit(&muxer->audio_frame->ch_layout);
     av_channel_layout_copy(&muxer->audio_frame->ch_layout, &muxer->audio_stream->codecpar->ch_layout);
 
     int ret = av_frame_get_buffer(muxer->audio_frame, 0);
