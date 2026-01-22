@@ -15,6 +15,7 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
 
 /* ===== Internal Radio Structure ===== */
 
@@ -111,6 +112,9 @@ SRConfig sr_config_default(void) {
     config.layout = sr_layout_default(1920, 1080);
     config.colors = sr_colors_default();
 
+    config.enable_dynamic_colors = true;  /* Enabled by default */
+    config.realtime = false;  /* Disabled by default (max speed for file output) */
+
     config.output_fd = STDOUT_FILENO;
 
     return config;
@@ -167,7 +171,8 @@ SRRadio *sr_radio_create(const SRConfig *config) {
     radio->renderer = sr_renderer_create(
         config->video_width, config->video_height,
         &config->layout, &config->colors,
-        config->font_path
+        config->font_path,
+        config->enable_dynamic_colors
     );
     if (!radio->renderer) {
         sr_radio_destroy(radio);
@@ -376,8 +381,17 @@ SRError sr_radio_run(SRRadio *radio) {
 
     int samples_per_frame = radio->config.audio_sample_rate / radio->config.video_fps;
 
+    /* Frame timing for realtime mode */
+    struct timespec frame_start, frame_end, sleep_time;
+    long frame_duration_ns = 1000000000L / radio->config.video_fps;  /* nanoseconds per frame */
+
     /* Main loop */
     while (radio->running) {
+        /* Record frame start time if in realtime mode */
+        if (radio->config.realtime) {
+            clock_gettime(CLOCK_MONOTONIC, &frame_start);
+        }
+
         /* Check for skip request */
         if (radio->skip_track) {
             radio->skip_track = 0;
@@ -445,6 +459,23 @@ SRError sr_radio_run(SRRadio *radio) {
         if (err != SR_OK) {
             SR_LOG_ERROR("Failed to write audio frame");
             break;
+        }
+
+        /* Frame pacing for realtime mode */
+        if (radio->config.realtime) {
+            clock_gettime(CLOCK_MONOTONIC, &frame_end);
+
+            /* Calculate elapsed time in nanoseconds */
+            long elapsed_ns = (frame_end.tv_sec - frame_start.tv_sec) * 1000000000L +
+                             (frame_end.tv_nsec - frame_start.tv_nsec);
+
+            /* Sleep for remaining time if we're ahead of schedule */
+            long sleep_ns = frame_duration_ns - elapsed_ns;
+            if (sleep_ns > 0) {
+                sleep_time.tv_sec = sleep_ns / 1000000000L;
+                sleep_time.tv_nsec = sleep_ns % 1000000000L;
+                nanosleep(&sleep_time, NULL);
+            }
         }
     }
 

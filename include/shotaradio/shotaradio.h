@@ -128,6 +128,12 @@ typedef struct SRConfig {
     SRLayout layout;              /* Visual layout configuration */
     SRColors colors;              /* Color configuration */
 
+    /* Dynamic color extraction */
+    bool enable_dynamic_colors;   /* Extract colors from cover art (default: true) */
+
+    /* Realtime mode */
+    bool realtime;                /* Enable frame pacing for live streaming (default: false) */
+
     /* Output settings */
     int output_fd;                /* Output file descriptor (default: 1 = stdout) */
 } SRConfig;

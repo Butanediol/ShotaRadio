@@ -36,6 +36,8 @@ typedef struct SRRenderer {
     /* Configuration */
     SRLayout layout;
     SRColors colors;
+    bool dynamic_colors_enabled;
+    SRColors default_colors;      /* Fallback when no cover or disabled */
 
     /* Font data */
     uint8_t *font_data;
@@ -71,12 +73,14 @@ typedef struct SRRenderer {
  * @param layout Layout configuration
  * @param colors Color configuration
  * @param font_path Path to TTF font file
+ * @param enable_dynamic_colors Enable dynamic color extraction from cover art
  * @return New renderer, or NULL on error
  */
 SRRenderer *sr_renderer_create(int width, int height,
                                const SRLayout *layout,
                                const SRColors *colors,
-                               const char *font_path);
+                               const char *font_path,
+                               bool enable_dynamic_colors);
 
 /**
  * Destroy a renderer.

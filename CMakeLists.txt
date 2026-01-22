@@ -40,6 +40,7 @@ set(SHOTARADIO_SOURCES
     src/sr_muxer.c
     src/sr_playlist.c
     src/sr_utils.c
+    src/sr_color.c
 )
 
 # Common include directories and link libraries

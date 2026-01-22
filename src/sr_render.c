@@ -5,6 +5,7 @@
 
 #include "sr_render.h"
 #include "sr_utils.h"
+#include "sr_color.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -283,7 +284,8 @@ static uint8_t *render_text(stbtt_fontinfo *font, float scale,
 SRRenderer *sr_renderer_create(int width, int height,
                                const SRLayout *layout,
                                const SRColors *colors,
-                               const char *font_path) {
+                               const char *font_path,
+                               bool enable_dynamic_colors) {
     SRRenderer *renderer = calloc(1, sizeof(SRRenderer));
     if (!renderer) {
         sr_set_error("Failed to allocate renderer");
@@ -320,6 +322,8 @@ SRRenderer *sr_renderer_create(int width, int height,
     /* Copy configuration */
     renderer->layout = *layout;
     renderer->colors = *colors;
+    renderer->dynamic_colors_enabled = enable_dynamic_colors;
+    renderer->default_colors = *colors;  /* Save original colors as fallback */
 
     /* Load font */
     FILE *f = fopen(font_path, "rb");
@@ -461,6 +465,35 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
                 STBIR_RGBA
             );
         }
+    }
+
+    /* Extract dynamic colors from cover art if enabled */
+    if (renderer->dynamic_colors_enabled && renderer->cover_resized &&
+        renderer->cover_actual_width >= 50 && renderer->cover_actual_height >= 50) {
+        SRColorPalette palette = sr_color_extract_palette(
+            renderer->cover_resized,
+            renderer->cover_actual_width,
+            renderer->cover_actual_height,
+            4  /* Extract 4 dominant colors */
+        );
+
+        if (palette.count > 0) {
+            uint32_t bg, spectrum, text;
+            sr_color_select_theme(&palette, &bg, &spectrum, &text);
+
+            renderer->colors.background = bg;
+            renderer->colors.spectrum = spectrum;
+            renderer->colors.text = text;
+
+            SR_LOG_DEBUG("Applied dynamic colors: bg=0x%08x, spectrum=0x%08x, text=0x%08x",
+                         bg, spectrum, text);
+        } else {
+            /* Fallback to default colors on extraction failure */
+            renderer->colors = renderer->default_colors;
+        }
+    } else {
+        /* Fallback to default colors when disabled or no cover */
+        renderer->colors = renderer->default_colors;
     }
 
     /* Render title text */

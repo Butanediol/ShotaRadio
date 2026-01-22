@@ -14,6 +14,8 @@
  *   -l, --loop            Enable repeat/loop mode
  *   -b, --bars <n>        Number of spectrum bars (default: 64)
  *   -v, --verbose         Enable verbose logging
+ *       --no-dynamic-colors  Disable dynamic color extraction from cover art
+ *       --no-realtime     Disable frame pacing (max speed for file output)
  *       --version         Print version and exit
  *       --help            Print this help and exit
  *
@@ -58,6 +60,8 @@ static void print_usage(const char *progname) {
         "  -l, --loop            Enable repeat/loop mode\n"
         "  -b, --bars <n>        Number of spectrum bars (default: 64)\n"
         "  -v, --verbose         Enable verbose logging\n"
+        "      --no-dynamic-colors  Disable dynamic color extraction from cover art\n"
+        "      --no-realtime     Disable frame pacing (max speed for file output)\n"
         "      --version         Print version and exit\n"
         "      --help            Print this help and exit\n"
         "\n"
@@ -97,6 +101,8 @@ int main(int argc, char *argv[]) {
     bool loop = false;
     int bars = 64;
     bool verbose = false;
+    bool dynamic_colors = true;  /* Enabled by default */
+    bool realtime = true;  /* Enabled by default for streaming */
 
     static struct option long_options[] = {
         {"width",   required_argument, NULL, 'w'},
@@ -107,6 +113,8 @@ int main(int argc, char *argv[]) {
         {"loop",    no_argument,       NULL, 'l'},
         {"bars",    required_argument, NULL, 'b'},
         {"verbose", no_argument,       NULL, 'v'},
+        {"no-dynamic-colors", no_argument, NULL, 'D'},
+        {"no-realtime", no_argument,   NULL, 'R'},
         {"version", no_argument,       NULL, 'V'},
         {"help",    no_argument,       NULL, '?'},
         {NULL,      0,                 NULL, 0}
@@ -138,6 +146,12 @@ int main(int argc, char *argv[]) {
                 break;
             case 'v':
                 verbose = true;
+                break;
+            case 'D':
+                dynamic_colors = false;
+                break;
+            case 'R':
+                realtime = false;
                 break;
             case 'V':
                 print_version();
@@ -212,6 +226,8 @@ int main(int argc, char *argv[]) {
     config.font_path = font_path;
     config.spectrum_bars = bars;
     config.layout = sr_layout_default(width, height);
+    config.enable_dynamic_colors = dynamic_colors;
+    config.realtime = realtime;
 
     /* Create radio */
     SRRadio *radio = sr_radio_create(&config);
@@ -248,6 +264,12 @@ int main(int argc, char *argv[]) {
     }
     if (loop) {
         fprintf(stderr, "[shotaradio] Loop enabled\n");
+    }
+    if (!dynamic_colors) {
+        fprintf(stderr, "[shotaradio] Dynamic colors disabled\n");
+    }
+    if (!realtime) {
+        fprintf(stderr, "[shotaradio] Realtime mode disabled (max speed)\n");
     }
 
     fprintf(stderr, "[shotaradio] Starting stream (%dx%d @ %d fps)...\n", width, height, fps);
