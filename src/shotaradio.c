@@ -54,26 +54,29 @@ struct SRRadio {
 SRLayout sr_layout_default(int width, int height) {
     SRLayout layout = {0};
 
-    /* Cover art: left side, vertically centered */
-    layout.cover_size = height / 2;
-    layout.cover_x = width / 10;
-    layout.cover_y = (height - layout.cover_size) / 2;
+    /* Cover art: centered, aspect ratio preserved */
+    layout.cover_max_width = width * 3 / 5;   /* 60% of screen width max */
+    layout.cover_max_height = height * 3 / 5; /* 60% of screen height max */
+    layout.cover_x = width / 2;               /* Horizontal center point */
+    layout.cover_y = height / 3;              /* Upper-center vertical position */
+    layout.cover_size = height / 2;           /* Legacy field, kept for compatibility */
 
-    /* Title: right of cover, upper portion */
-    layout.title_x = layout.cover_x + layout.cover_size + width / 20;
-    layout.title_y = layout.cover_y + height / 20;
-    layout.title_font_size = height / 15.0f;
+    /* Title: centered below cover */
+    layout.title_x = width / 2;               /* Horizontal center */
+    layout.title_y = height * 2 / 3;          /* Below cover area */
+    layout.title_font_size = height / 20.0f;
 
-    /* Artist: below title */
-    layout.artist_x = layout.title_x;
-    layout.artist_y = layout.title_y + (int)(layout.title_font_size * 1.5f);
-    layout.artist_font_size = height / 22.0f;
+    /* Artist: centered below title */
+    layout.artist_x = width / 2;              /* Horizontal center */
+    layout.artist_y = layout.title_y + (int)(layout.title_font_size * 1.8f);
+    layout.artist_font_size = height / 28.0f;
 
-    /* Spectrum: bottom of screen */
-    layout.spectrum_x = width / 10;
-    layout.spectrum_y = height - height / 5;
-    layout.spectrum_width = width * 8 / 10;
-    layout.spectrum_height = height / 8;
+    /* Spectrum: full-screen background */
+    layout.spectrum_x = 0;
+    layout.spectrum_y = 0;
+    layout.spectrum_width = width;
+    layout.spectrum_height = height;
+    layout.spectrum_fullscreen = true;
 
     return layout;
 }

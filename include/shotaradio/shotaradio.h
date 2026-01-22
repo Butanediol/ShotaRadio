@@ -78,6 +78,8 @@ typedef struct SRLayout {
     int cover_x;
     int cover_y;
     int cover_size;
+    int cover_max_width;      /* Maximum width constraint for aspect ratio preservation */
+    int cover_max_height;     /* Maximum height constraint for aspect ratio preservation */
 
     /* Title text */
     int title_x;
@@ -94,6 +96,7 @@ typedef struct SRLayout {
     int spectrum_y;
     int spectrum_width;
     int spectrum_height;
+    bool spectrum_fullscreen;  /* Whether spectrum covers entire screen as background */
 } SRLayout;
 
 /** Color configuration (ARGB format: 0xAARRGGBB) */

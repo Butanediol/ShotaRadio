@@ -47,6 +47,12 @@ typedef struct SRRenderer {
     uint8_t *cover_resized;
     int cover_size;
 
+    /* Actual cover dimensions after aspect ratio preservation */
+    int cover_actual_width;
+    int cover_actual_height;
+    int cover_actual_x;
+    int cover_actual_y;
+
     /* Pre-rendered text bitmaps */
     uint8_t *title_bitmap;
     int title_width;

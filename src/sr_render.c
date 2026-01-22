@@ -401,15 +401,63 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
     free(renderer->artist_bitmap);
     renderer->artist_bitmap = NULL;
 
-    /* Resize cover art */
+    /* Reset actual cover dimensions */
+    renderer->cover_actual_width = 0;
+    renderer->cover_actual_height = 0;
+    renderer->cover_actual_x = 0;
+    renderer->cover_actual_y = 0;
+
+    /* Resize cover art with aspect ratio preservation */
     renderer->cover_size = renderer->layout.cover_size;
 
     if (info->cover_data && info->cover_width > 0 && info->cover_height > 0) {
-        renderer->cover_resized = malloc(renderer->cover_size * renderer->cover_size * 4);
+        int max_w = renderer->layout.cover_max_width;
+        int max_h = renderer->layout.cover_max_height;
+
+        /* Calculate aspect ratio */
+        float aspect = (float)info->cover_width / (float)info->cover_height;
+
+        /* Determine target dimensions within max constraints */
+        int target_w, target_h;
+
+        if (aspect >= 1.0f) {
+            /* Wider than tall or square */
+            target_w = max_w;
+            target_h = (int)(max_w / aspect);
+
+            /* Check if height exceeds constraint */
+            if (target_h > max_h) {
+                target_h = max_h;
+                target_w = (int)(max_h * aspect);
+            }
+        } else {
+            /* Taller than wide */
+            target_h = max_h;
+            target_w = (int)(max_h * aspect);
+
+            /* Check if width exceeds constraint */
+            if (target_w > max_w) {
+                target_w = max_w;
+                target_h = (int)(max_w / aspect);
+            }
+        }
+
+        /* Apply minimum size check to prevent invisible covers */
+        if (target_w < 100) target_w = 100;
+        if (target_h < 100) target_h = 100;
+
+        /* Calculate centered position */
+        renderer->cover_actual_width = target_w;
+        renderer->cover_actual_height = target_h;
+        renderer->cover_actual_x = renderer->layout.cover_x - target_w / 2;
+        renderer->cover_actual_y = renderer->layout.cover_y - target_h / 2;
+
+        /* Allocate and resize cover */
+        renderer->cover_resized = malloc(target_w * target_h * 4);
         if (renderer->cover_resized) {
             stbir_resize_uint8_linear(
                 info->cover_data, info->cover_width, info->cover_height, 0,
-                renderer->cover_resized, renderer->cover_size, renderer->cover_size, 0,
+                renderer->cover_resized, target_w, target_h, 0,
                 STBIR_RGBA
             );
         }
@@ -433,9 +481,10 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
         );
     }
 
-    SR_LOG_DEBUG("Set track: %s - %s (cover: %s)",
+    SR_LOG_DEBUG("Set track: %s - %s (cover: %s, %dx%d)",
                  info->artist, info->title,
-                 renderer->cover_resized ? "yes" : "no");
+                 renderer->cover_resized ? "yes" : "no",
+                 renderer->cover_actual_width, renderer->cover_actual_height);
 }
 
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars) {
@@ -446,36 +495,19 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
     /* Clear to background color */
     fill_rect(fb, 0, 0, fb->width, fb->height, renderer->colors.background);
 
-    /* Draw cover art */
-    if (renderer->cover_resized) {
-        blit_rgba(fb, renderer->layout.cover_x, renderer->layout.cover_y,
-                  renderer->cover_resized,
-                  renderer->cover_size, renderer->cover_size,
-                  renderer->cover_size * 4);
-    }
-
-    /* Draw title */
-    if (renderer->title_bitmap) {
-        blit_alpha(fb, renderer->layout.title_x, renderer->layout.title_y,
-                   renderer->title_bitmap,
-                   renderer->title_width, renderer->title_height,
-                   renderer->colors.text);
-    }
-
-    /* Draw artist */
-    if (renderer->artist_bitmap) {
-        blit_alpha(fb, renderer->layout.artist_x, renderer->layout.artist_y,
-                   renderer->artist_bitmap,
-                   renderer->artist_width, renderer->artist_height,
-                   renderer->colors.text);
-    }
-
-    /* Draw spectrum bars */
+    /* Draw spectrum bars as background layer (drawn first, behind everything) */
     if (bars && num_bars > 0) {
         int spec_x = renderer->layout.spectrum_x;
         int spec_y = renderer->layout.spectrum_y;
         int spec_w = renderer->layout.spectrum_width;
         int spec_h = renderer->layout.spectrum_height;
+
+        /* Use semi-transparent color for full-screen background effect */
+        uint32_t spectrum_color = renderer->colors.spectrum;
+        if (renderer->layout.spectrum_fullscreen) {
+            /* Apply 25% opacity for background effect */
+            spectrum_color = (spectrum_color & 0x00FFFFFF) | 0x40000000;
+        }
 
         int bar_width = (spec_w - (num_bars - 1) * 2) / num_bars;  /* 2px gap */
         if (bar_width < 1) bar_width = 1;
@@ -489,8 +521,34 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
             int bx = spec_x + i * (bar_width + gap);
             int by = spec_y + spec_h - bar_height;
 
-            fill_rect(fb, bx, by, bar_width, bar_height, renderer->colors.spectrum);
+            fill_rect(fb, bx, by, bar_width, bar_height, spectrum_color);
         }
+    }
+
+    /* Draw cover art (using actual dimensions) */
+    if (renderer->cover_resized && renderer->cover_actual_width > 0) {
+        blit_rgba(fb, renderer->cover_actual_x, renderer->cover_actual_y,
+                  renderer->cover_resized,
+                  renderer->cover_actual_width, renderer->cover_actual_height,
+                  renderer->cover_actual_width * 4);
+    }
+
+    /* Draw title (centered) */
+    if (renderer->title_bitmap) {
+        int text_x = renderer->layout.title_x - renderer->title_width / 2;
+        blit_alpha(fb, text_x, renderer->layout.title_y,
+                   renderer->title_bitmap,
+                   renderer->title_width, renderer->title_height,
+                   renderer->colors.text);
+    }
+
+    /* Draw artist (centered) */
+    if (renderer->artist_bitmap) {
+        int text_x = renderer->layout.artist_x - renderer->artist_width / 2;
+        blit_alpha(fb, text_x, renderer->layout.artist_y,
+                   renderer->artist_bitmap,
+                   renderer->artist_width, renderer->artist_height,
+                   renderer->colors.text);
     }
 
     /* Convert to YUV420p */
