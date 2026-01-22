@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  shotaradio:
+    build: .
+    image: shotaradio:latest
+    volumes:
+      # Mount your music directory
+      - ./music:/music:ro
+      # Mount system fonts (adjust path for your OS)
+      - /usr/share/fonts:/fonts:ro
+    command: >
+      -f /fonts/TTF/DejaVuSans.ttf
+      -l
+      -s
+      /music
+    stdin_open: true
+    tty: true
+
+  # Example: Stream to file
+  shotaradio-file:
+    build: .
+    image: shotaradio:latest
+    volumes:
+      - ./music:/music:ro
+      - /usr/share/fonts:/fonts:ro
+      - ./output:/output
+    entrypoint: /bin/sh
+    command: >
+      -c "shotaradio-cli -f /fonts/TTF/DejaVuSans.ttf -l /music |
+          ffmpeg -f nut -i - -c:v libx264 -c:a aac /output/stream.mp4"
