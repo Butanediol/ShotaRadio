@@ -92,9 +92,35 @@ static void blit_rgba(SRFrameBuffer *fb, int dx, int dy,
     }
 }
 
-static void blit_alpha(SRFrameBuffer *fb, int dx, int dy,
-                       const uint8_t *alpha_map, int sw, int sh,
-                       uint32_t color) {
+static void blit_rgba_overwrite(SRFrameBuffer *fb, int dx, int dy,
+                                const uint8_t *src, int sw, int sh, int src_stride) {
+    for (int y = 0; y < sh; y++) {
+        int py = dy + y;
+        if (py < 0 || py >= fb->height) continue;
+
+        int dst_row = py * fb->stride;
+        int src_row = y * src_stride;
+
+        for (int x = 0; x < sw; x++) {
+            int px = dx + x;
+            if (px < 0 || px >= fb->width) continue;
+
+            int src_idx = src_row + x * 4;
+            int dst_idx = dst_row + px * fb->channels;
+
+            fb->data[dst_idx + 0] = src[src_idx + 0];
+            fb->data[dst_idx + 1] = src[src_idx + 1];
+            fb->data[dst_idx + 2] = src[src_idx + 2];
+            if (fb->channels == 4) {
+                fb->data[dst_idx + 3] = src[src_idx + 3];
+            }
+        }
+    }
+}
+
+static void blit_alpha_to_rgba(SRFrameBuffer *fb, int dx, int dy,
+                               const uint8_t *alpha_map, int sw, int sh,
+                               uint32_t color) {
     uint8_t r = color_r(color);
     uint8_t g = color_g(color);
     uint8_t b = color_b(color);
@@ -112,15 +138,11 @@ static void blit_alpha(SRFrameBuffer *fb, int dx, int dy,
 
             int dst_idx = py * fb->stride + px * fb->channels;
 
-            if (a == 255) {
-                fb->data[dst_idx + 0] = r;
-                fb->data[dst_idx + 1] = g;
-                fb->data[dst_idx + 2] = b;
-            } else {
-                float alpha = a / 255.0f;
-                fb->data[dst_idx + 0] = (uint8_t)(r * alpha + fb->data[dst_idx + 0] * (1 - alpha));
-                fb->data[dst_idx + 1] = (uint8_t)(g * alpha + fb->data[dst_idx + 1] * (1 - alpha));
-                fb->data[dst_idx + 2] = (uint8_t)(b * alpha + fb->data[dst_idx + 2] * (1 - alpha));
+            fb->data[dst_idx + 0] = r;
+            fb->data[dst_idx + 1] = g;
+            fb->data[dst_idx + 2] = b;
+            if (fb->channels == 4) {
+                fb->data[dst_idx + 3] = a;
             }
         }
     }
@@ -268,6 +290,14 @@ SRRenderer *sr_renderer_create(int width, int height,
         return NULL;
     }
 
+    renderer->base_rgba = malloc(width * height * 4);
+    renderer->overlay_rgba = malloc(width * height * 4);
+    if (!renderer->base_rgba || !renderer->overlay_rgba) {
+        sr_set_error("Failed to allocate render caches");
+        sr_renderer_destroy(renderer);
+        return NULL;
+    }
+
     renderer->sws_ctx = sws_getContext(
         width, height, AV_PIX_FMT_RGBA,
         width, height, AV_PIX_FMT_YUV420P,
@@ -284,6 +314,7 @@ SRRenderer *sr_renderer_create(int width, int height,
     renderer->colors = *colors;
     renderer->dynamic_colors_enabled = enable_dynamic_colors;
     renderer->default_colors = *colors;  /* Save original colors as fallback */
+    renderer->cache_valid = false;
 
     /* Load font */
     FILE *f = fopen(font_path, "rb");
@@ -346,6 +377,8 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     free(renderer->yuv_y);
     free(renderer->yuv_u);
     free(renderer->yuv_v);
+    free(renderer->base_rgba);
+    free(renderer->overlay_rgba);
     free(renderer->font_data);
     free(renderer->font_info);
     free(renderer->cover_resized);
@@ -353,6 +386,87 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     free(renderer->artist_bitmap);
 
     free(renderer);
+}
+
+static void update_bounds(int *min_x, int *min_y, int *max_x, int *max_y,
+                          int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (x < *min_x) *min_x = x;
+    if (y < *min_y) *min_y = y;
+    if (x + w > *max_x) *max_x = x + w;
+    if (y + h > *max_y) *max_y = y + h;
+}
+
+static void sr_renderer_build_cache(SRRenderer *renderer) {
+    SRFrameBuffer base = renderer->frame;
+    base.data = renderer->base_rgba;
+
+    SRFrameBuffer overlay = renderer->frame;
+    overlay.data = renderer->overlay_rgba;
+
+    memset(base.data, 0, base.height * base.stride);
+    fill_rect(&base, 0, 0, base.width, base.height, renderer->colors.background);
+    memset(overlay.data, 0, overlay.height * overlay.stride);
+
+    int min_x = base.width;
+    int min_y = base.height;
+    int max_x = 0;
+    int max_y = 0;
+    bool has_overlay = false;
+
+    if (renderer->cover_resized && renderer->cover_actual_width > 0) {
+        blit_rgba_overwrite(&overlay, renderer->cover_actual_x, renderer->cover_actual_y,
+                            renderer->cover_resized,
+                            renderer->cover_actual_width, renderer->cover_actual_height,
+                            renderer->cover_actual_width * 4);
+        update_bounds(&min_x, &min_y, &max_x, &max_y,
+                      renderer->cover_actual_x, renderer->cover_actual_y,
+                      renderer->cover_actual_width, renderer->cover_actual_height);
+        has_overlay = true;
+    }
+
+    if (renderer->title_bitmap) {
+        int text_x = renderer->layout.title_x - renderer->title_width / 2;
+        int text_y = renderer->layout.title_y;
+        blit_alpha_to_rgba(&overlay, text_x, text_y,
+                           renderer->title_bitmap,
+                           renderer->title_width, renderer->title_height,
+                           renderer->colors.text);
+        update_bounds(&min_x, &min_y, &max_x, &max_y,
+                      text_x, text_y, renderer->title_width, renderer->title_height);
+        has_overlay = true;
+    }
+
+    if (renderer->artist_bitmap) {
+        int text_x = renderer->layout.artist_x - renderer->artist_width / 2;
+        int text_y = renderer->layout.artist_y;
+        blit_alpha_to_rgba(&overlay, text_x, text_y,
+                           renderer->artist_bitmap,
+                           renderer->artist_width, renderer->artist_height,
+                           renderer->colors.text);
+        update_bounds(&min_x, &min_y, &max_x, &max_y,
+                      text_x, text_y, renderer->artist_width, renderer->artist_height);
+        has_overlay = true;
+    }
+
+    if (has_overlay) {
+        if (min_x < 0) min_x = 0;
+        if (min_y < 0) min_y = 0;
+        if (max_x > base.width) max_x = base.width;
+        if (max_y > base.height) max_y = base.height;
+
+        renderer->overlay_x = min_x;
+        renderer->overlay_y = min_y;
+        renderer->overlay_w = max_x - min_x;
+        renderer->overlay_h = max_y - min_y;
+    } else {
+        renderer->overlay_x = 0;
+        renderer->overlay_y = 0;
+        renderer->overlay_w = 0;
+        renderer->overlay_h = 0;
+    }
+
+    renderer->cache_valid = true;
 }
 
 void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
@@ -479,6 +593,8 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
                  info->artist, info->title,
                  renderer->cover_resized ? "yes" : "no",
                  renderer->cover_actual_width, renderer->cover_actual_height);
+
+    renderer->cache_valid = false;
 }
 
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars) {
@@ -486,8 +602,12 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
 
     SRFrameBuffer *fb = &renderer->frame;
 
-    /* Clear to background color */
-    fill_rect(fb, 0, 0, fb->width, fb->height, renderer->colors.background);
+    if (!renderer->cache_valid) {
+        sr_renderer_build_cache(renderer);
+    }
+
+    /* Start from cached background */
+    memcpy(fb->data, renderer->base_rgba, fb->height * fb->stride);
 
     /* Draw spectrum bars as background layer (drawn first, behind everything) */
     if (bars && num_bars > 0) {
@@ -519,30 +639,13 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         }
     }
 
-    /* Draw cover art (using actual dimensions) */
-    if (renderer->cover_resized && renderer->cover_actual_width > 0) {
-        blit_rgba(fb, renderer->cover_actual_x, renderer->cover_actual_y,
-                  renderer->cover_resized,
-                  renderer->cover_actual_width, renderer->cover_actual_height,
-                  renderer->cover_actual_width * 4);
-    }
-
-    /* Draw title (centered) */
-    if (renderer->title_bitmap) {
-        int text_x = renderer->layout.title_x - renderer->title_width / 2;
-        blit_alpha(fb, text_x, renderer->layout.title_y,
-                   renderer->title_bitmap,
-                   renderer->title_width, renderer->title_height,
-                   renderer->colors.text);
-    }
-
-    /* Draw artist (centered) */
-    if (renderer->artist_bitmap) {
-        int text_x = renderer->layout.artist_x - renderer->artist_width / 2;
-        blit_alpha(fb, text_x, renderer->layout.artist_y,
-                   renderer->artist_bitmap,
-                   renderer->artist_width, renderer->artist_height,
-                   renderer->colors.text);
+    /* Composite cached overlay (cover + text) */
+    if (renderer->overlay_w > 0 && renderer->overlay_h > 0) {
+        const uint8_t *overlay = renderer->overlay_rgba +
+                                 renderer->overlay_y * fb->stride +
+                                 renderer->overlay_x * 4;
+        blit_rgba(fb, renderer->overlay_x, renderer->overlay_y,
+                  overlay, renderer->overlay_w, renderer->overlay_h, fb->stride);
     }
 
     /* Convert to YUV420p */

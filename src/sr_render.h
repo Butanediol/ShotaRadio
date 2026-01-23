@@ -34,6 +34,13 @@ typedef struct SRRenderer {
     int yuv_stride_y;
     int yuv_stride_uv;
     struct SwsContext *sws_ctx;
+    uint8_t *base_rgba;
+    uint8_t *overlay_rgba;
+    int overlay_x;
+    int overlay_y;
+    int overlay_w;
+    int overlay_h;
+    bool cache_valid;
 
     /* Configuration */
     SRLayout layout;
