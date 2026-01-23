@@ -21,7 +21,7 @@ static int write_packet(void *opaque, const uint8_t *buf, int buf_size) {
 
 SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
                          int audio_sample_rate, int audio_channels,
-                         int output_fd) {
+                         int output_fd, bool realtime) {
     SRMuxer *muxer = calloc(1, sizeof(SRMuxer));
     if (!muxer) {
         sr_set_error("Failed to allocate muxer");
@@ -34,6 +34,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->audio_sample_rate = audio_sample_rate;
     muxer->audio_channels = audio_channels;
     muxer->output_fd = output_fd;
+    muxer->realtime = realtime;
 
     /* Allocate custom I/O buffer */
     size_t io_buffer_size = 32768;
@@ -296,7 +297,12 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
     AVRational fps_timebase = {1, muxer->video_fps};
     av_packet_rescale_ts(muxer->packet, fps_timebase, muxer->video_stream->time_base);
 
-    ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+    /* Use interleaved writes for realtime (A/V sync), non-interleaved for max speed */
+    if (muxer->realtime) {
+        ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+    } else {
+        ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+    }
     if (ret < 0) {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, errbuf, sizeof(errbuf));
@@ -362,7 +368,12 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
     muxer->packet->dts = muxer->audio_frame->pts;
     muxer->packet->duration = num_frames;
 
-    ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+    /* Use interleaved writes for realtime (A/V sync), non-interleaved for max speed */
+    if (muxer->realtime) {
+        ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+    } else {
+        ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+    }
     if (ret < 0) {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, errbuf, sizeof(errbuf));

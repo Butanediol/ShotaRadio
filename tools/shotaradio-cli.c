@@ -121,7 +121,7 @@ int main(int argc, char *argv[]) {
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "w:H:r:f:slb:v", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "w:H:r:f:slb:vDR", long_options, NULL)) != -1) {
         switch (opt) {
             case 'w':
                 width = atoi(optarg);

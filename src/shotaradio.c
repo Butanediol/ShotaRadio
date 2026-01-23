@@ -183,7 +183,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
     radio->muxer = sr_muxer_create(
         config->video_width, config->video_height, config->video_fps,
         config->audio_sample_rate, config->audio_channels,
-        config->output_fd
+        config->output_fd, config->realtime
     );
     if (!radio->muxer) {
         sr_radio_destroy(radio);
@@ -291,7 +291,7 @@ SRError sr_radio_set_output_fd(SRRadio *radio, int fd) {
     radio->muxer = sr_muxer_create(
         radio->config.video_width, radio->config.video_height, radio->config.video_fps,
         radio->config.audio_sample_rate, radio->config.audio_channels,
-        fd
+        fd, radio->config.realtime
     );
 
     if (!radio->muxer) {

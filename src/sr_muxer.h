@@ -42,6 +42,7 @@ typedef struct SRMuxer {
 
     /* State */
     bool header_written;
+    bool realtime;  /* Use interleaved writes for A/V sync */
 } SRMuxer;
 
 /**
@@ -53,11 +54,12 @@ typedef struct SRMuxer {
  * @param audio_sample_rate Audio sample rate
  * @param audio_channels Audio channel count
  * @param output_fd Output file descriptor (e.g., 1 for stdout)
+ * @param realtime Use interleaved writes for A/V sync (true for streaming, false for max speed)
  * @return New muxer, or NULL on error
  */
 SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
                          int audio_sample_rate, int audio_channels,
-                         int output_fd);
+                         int output_fd, bool realtime);
 
 /**
  * Destroy a muxer.
