@@ -243,6 +243,7 @@ SRError sr_audio_decoder_open(SRAudioDecoder *decoder, const char *filepath) {
     decoder->sample_buffer_size = 0;
     decoder->sample_buffer_pos = 0;
     decoder->eof = false;
+    decoder->total_samples_consumed = 0;
 
     SR_LOG_INFO("Opened: %s - %s", decoder->track_info.artist, decoder->track_info.title);
 
@@ -386,6 +387,10 @@ int sr_audio_decoder_read(SRAudioDecoder *decoder, float *out_samples, int num_f
                decoder->sample_buffer + decoder->sample_buffer_pos,
                samples_to_copy * sizeof(float));
         decoder->sample_buffer_pos += samples_to_copy;
+
+        /* Track consumed samples for position tracking */
+        int frames_consumed = samples_to_copy / decoder->out_channels;
+        decoder->total_samples_consumed += frames_consumed;
     }
 
     return samples_to_copy / decoder->out_channels;
@@ -404,7 +409,8 @@ const SRTrackInfo *sr_audio_decoder_get_track_info(SRAudioDecoder *decoder) {
 int64_t sr_audio_decoder_get_position(SRAudioDecoder *decoder) {
     if (!decoder || !decoder->fmt_ctx) return -1;
 
-    /* This is a rough estimate based on samples consumed */
-    /* For more accuracy, we'd need to track PTS */
-    return 0;  /* TODO: Implement position tracking */
+    /* Calculate position from samples consumed */
+    int64_t position_ms = (decoder->total_samples_consumed * 1000LL) / decoder->out_sample_rate;
+
+    return position_ms;
 }

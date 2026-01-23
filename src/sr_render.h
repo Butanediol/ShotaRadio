@@ -72,6 +72,10 @@ typedef struct SRRenderer {
     uint8_t *artist_bitmap;
     int artist_width;
     int artist_height;
+
+    /* Progress bar state */
+    int64_t current_position_ms;
+    int64_t current_duration_ms;
 } SRRenderer;
 
 /**
@@ -106,6 +110,16 @@ void sr_renderer_destroy(SRRenderer *renderer);
  * @param info Track info (cover_data may be NULL)
  */
 void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info);
+
+/**
+ * Update playback position for progress bar rendering.
+ * Call this every frame from main loop.
+ *
+ * @param renderer Renderer instance
+ * @param position_ms Current position in milliseconds
+ * @param duration_ms Total duration in milliseconds
+ */
+void sr_renderer_set_position(SRRenderer *renderer, int64_t position_ms, int64_t duration_ms);
 
 /**
  * Render a frame with the given spectrum.

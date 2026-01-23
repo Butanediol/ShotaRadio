@@ -97,6 +97,10 @@ typedef struct SRLayout {
     int spectrum_width;
     int spectrum_height;
     bool spectrum_fullscreen;  /* Whether spectrum covers entire screen as background */
+
+    /* Progress bar */
+    int progress_bar_height;      /* Height in pixels (default: 8) */
+    bool progress_bar_enabled;    /* Enable/disable progress bar (default: true) */
 } SRLayout;
 
 /** Color configuration (ARGB format: 0xAARRGGBB) */

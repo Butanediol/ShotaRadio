@@ -79,6 +79,10 @@ SRLayout sr_layout_default(int width, int height) {
     layout.spectrum_height = height;
     layout.spectrum_fullscreen = true;
 
+    /* Progress bar: thin bar at top of screen */
+    layout.progress_bar_height = 8;
+    layout.progress_bar_enabled = true;
+
     return layout;
 }
 
@@ -452,6 +456,10 @@ SRError sr_radio_run(SRRadio *radio) {
         }
 
         if (!skip_video) {
+            /* Get current position for progress bar */
+            int64_t position_ms = sr_audio_decoder_get_position(radio->audio);
+            sr_renderer_set_position(radio->renderer, position_ms, radio->current_track.duration_ms);
+
             /* Analyze spectrum */
             sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);
 

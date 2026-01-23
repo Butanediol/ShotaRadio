@@ -37,6 +37,9 @@ typedef struct SRAudioDecoder {
     AVFrame *frame;
     AVPacket *packet;
     bool eof;
+
+    /* Position tracking */
+    int64_t total_samples_consumed;  /* Total samples read since file open */
 } SRAudioDecoder;
 
 /**

@@ -597,6 +597,12 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
     renderer->cache_valid = false;
 }
 
+void sr_renderer_set_position(SRRenderer *renderer, int64_t position_ms, int64_t duration_ms) {
+    if (!renderer) return;
+    renderer->current_position_ms = position_ms;
+    renderer->current_duration_ms = duration_ms;
+}
+
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars) {
     if (!renderer) return;
 
@@ -646,6 +652,28 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                                  renderer->overlay_x * 4;
         blit_rgba(fb, renderer->overlay_x, renderer->overlay_y,
                   overlay, renderer->overlay_w, renderer->overlay_h, fb->stride);
+    }
+
+    /* Draw progress bar on top layer */
+    if (renderer->layout.progress_bar_enabled &&
+        renderer->current_duration_ms > 0) {
+
+        int bar_height = renderer->layout.progress_bar_height;
+        int bar_y = 0;  /* Top of screen */
+        int bar_width = fb->width;
+
+        /* Calculate progress percentage */
+        float progress = (float)renderer->current_position_ms /
+                         (float)renderer->current_duration_ms;
+        if (progress > 1.0f) progress = 1.0f;
+        if (progress < 0.0f) progress = 0.0f;
+
+        int filled_width = (int)(progress * bar_width);
+
+        /* Draw filled portion using spectrum color */
+        if (filled_width > 0) {
+            fill_rect(fb, 0, bar_y, filled_width, bar_height, renderer->colors.spectrum);
+        }
     }
 
     /* Convert to YUV420p */
