@@ -20,10 +20,7 @@ COPY . .
 RUN cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DSHOTARADIO_BUILD_CLI=ON \
-    -DSHOTARADIO_BUILD_EXAMPLES=OFF \
-    -DSHOTARADIO_BUILD_TESTS=OFF \
-    -DSHOTARADIO_SHARED=OFF \
-    -DSHOTARADIO_STATIC=ON && \
+    -DSHOTARADIO_BUILD_EXAMPLES=OFF && \
     cmake --build build --config Release
 
 # Stage 2: Runtime
@@ -36,7 +33,7 @@ RUN apk add --no-cache \
     libgcc \
     libstdc++
 
-# Copy binary from builder
+# Copy binary from builder (statically linked with libshotaradio)
 COPY --from=builder /build/build/shotaradio-cli /usr/local/bin/shotaradio-cli
 
 # Create directory for music and fonts
