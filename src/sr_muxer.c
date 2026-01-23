@@ -112,7 +112,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->fmt_ctx->pb->seekable = 0;
     muxer->fmt_ctx->max_interleave_delta = 0;
 
-    /* Create video stream (raw YUV420p) */
+    /* Create video stream (raw RGBA) */
     muxer->video_stream = avformat_new_stream(muxer->fmt_ctx, NULL);
     if (!muxer->video_stream) {
         sr_muxer_destroy(muxer);
@@ -122,11 +122,10 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
 
     muxer->video_stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
     muxer->video_stream->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
-    muxer->video_stream->codecpar->format = AV_PIX_FMT_YUV420P;
+    muxer->video_stream->codecpar->format = AV_PIX_FMT_RGBA;
     muxer->video_stream->codecpar->width = video_width;
     muxer->video_stream->codecpar->height = video_height;
-    muxer->video_stream->codecpar->color_range = AVCOL_RANGE_MPEG;
-    muxer->video_stream->codecpar->codec_tag = MKTAG('I','4','2','0');  /* YUV420P codec tag */
+    muxer->video_stream->codecpar->codec_tag = MKTAG('R','G','B','A');  /* Explicit RGBA tag */
     muxer->video_stream->time_base = (AVRational){1, video_fps};
     muxer->video_stream->avg_frame_rate = (AVRational){video_fps, 1};
     muxer->video_stream->r_frame_rate = (AVRational){video_fps, 1};
@@ -194,9 +193,9 @@ void sr_muxer_destroy(SRMuxer *muxer) {
 }
 
 SRError sr_muxer_write_video(SRMuxer *muxer,
-                             const uint8_t *y, const uint8_t *u, const uint8_t *v,
-                             int stride_y, int stride_uv) {
-    if (!muxer || !y || !u || !v) {
+                             const uint8_t *rgba_data,
+                             int stride) {
+    if (!muxer || !rgba_data) {
         return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid muxer or data");
     }
 
@@ -214,8 +213,8 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
     /* Create packet from frame data */
     av_packet_unref(muxer->packet);
 
-    /* For raw video, pack the frame data into a packet (no padding) */
-    int total_size = av_image_get_buffer_size(AV_PIX_FMT_YUV420P,
+    /* For raw RGBA video, pack the frame data into a packet */
+    int total_size = av_image_get_buffer_size(AV_PIX_FMT_RGBA,
                                               muxer->video_width,
                                               muxer->video_height,
                                               1);
@@ -228,12 +227,12 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
         return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
     }
 
-    /* Copy frame data to packet (planar YUV420p, no padding) */
-    const uint8_t *src_data[4] = {y, u, v, NULL};
-    const int src_linesize[4] = {stride_y, stride_uv, stride_uv, 0};
+    /* Copy RGBA frame data to packet */
+    const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
+    const int src_linesize[4] = {stride, 0, 0, 0};
     ret = av_image_copy_to_buffer(muxer->packet->data, total_size,
                                   src_data, src_linesize,
-                                  AV_PIX_FMT_YUV420P,
+                                  AV_PIX_FMT_RGBA,
                                   muxer->video_width, muxer->video_height, 1);
     if (ret < 0) {
         return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to pack video frame");

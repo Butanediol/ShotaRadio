@@ -9,7 +9,6 @@
 #include <shotaradio/shotaradio.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -20,7 +19,7 @@ typedef struct SRMuxer {
     AVStream *video_stream;
     AVStream *audio_stream;
 
-    /* Video (YUV420p) */
+    /* Video (RGBA) */
     int video_width;
     int video_height;
     int video_fps;
@@ -69,16 +68,13 @@ void sr_muxer_destroy(SRMuxer *muxer);
  * Write a video frame.
  *
  * @param muxer Muxer instance
- * @param y Y plane data
- * @param u U plane data
- * @param v V plane data
- * @param stride_y Y plane stride
- * @param stride_uv U/V plane stride
+ * @param rgba_data RGBA frame data (interleaved, 4 bytes per pixel)
+ * @param stride Row stride in bytes (typically width * 4)
  * @return SR_OK on success, error code on failure
  */
 SRError sr_muxer_write_video(SRMuxer *muxer,
-                             const uint8_t *y, const uint8_t *u, const uint8_t *v,
-                             int stride_y, int stride_uv);
+                             const uint8_t *rgba_data,
+                             int stride);
 
 /**
  * Write audio samples.

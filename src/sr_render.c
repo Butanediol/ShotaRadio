@@ -10,8 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <libavutil/pixfmt.h>
-#include <libswscale/swscale.h>
 
 /* stb_image already defined in sr_audio.c, just need declarations */
 #include "stb_image.h"
@@ -276,35 +274,10 @@ SRRenderer *sr_renderer_create(int width, int height,
         return NULL;
     }
 
-    /* Allocate YUV planes */
-    renderer->yuv_stride_y = width;
-    renderer->yuv_stride_uv = width / 2;
-
-    renderer->yuv_y = malloc(width * height);
-    renderer->yuv_u = malloc((width / 2) * (height / 2));
-    renderer->yuv_v = malloc((width / 2) * (height / 2));
-
-    if (!renderer->yuv_y || !renderer->yuv_u || !renderer->yuv_v) {
-        sr_set_error("Failed to allocate YUV planes");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
     renderer->base_rgba = malloc(width * height * 4);
     renderer->overlay_rgba = malloc(width * height * 4);
     if (!renderer->base_rgba || !renderer->overlay_rgba) {
         sr_set_error("Failed to allocate render caches");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
-    renderer->sws_ctx = sws_getContext(
-        width, height, AV_PIX_FMT_RGBA,
-        width, height, AV_PIX_FMT_YUV420P,
-        SWS_FAST_BILINEAR, NULL, NULL, NULL
-    );
-    if (!renderer->sws_ctx) {
-        sr_set_error("Failed to create colorspace converter");
         sr_renderer_destroy(renderer);
         return NULL;
     }
@@ -372,11 +345,7 @@ SRRenderer *sr_renderer_create(int width, int height,
 void sr_renderer_destroy(SRRenderer *renderer) {
     if (!renderer) return;
 
-    sws_freeContext(renderer->sws_ctx);
     free(renderer->frame.data);
-    free(renderer->yuv_y);
-    free(renderer->yuv_u);
-    free(renderer->yuv_v);
     free(renderer->base_rgba);
     free(renderer->overlay_rgba);
     free(renderer->font_data);
@@ -675,30 +644,19 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
             fill_rect(fb, 0, bar_y, filled_width, bar_height, renderer->colors.spectrum);
         }
     }
-
-    /* Convert to YUV420p */
-    const uint8_t *src_slices[4] = {fb->data, NULL, NULL, NULL};
-    int src_stride[4] = {fb->stride, 0, 0, 0};
-    uint8_t *dst_slices[4] = {renderer->yuv_y, renderer->yuv_u, renderer->yuv_v, NULL};
-    int dst_stride[4] = {renderer->yuv_stride_y, renderer->yuv_stride_uv, renderer->yuv_stride_uv, 0};
-
-    sws_scale(renderer->sws_ctx, src_slices, src_stride, 0, fb->height, dst_slices, dst_stride);
 }
 
-void sr_renderer_get_yuv(SRRenderer *renderer,
-                         uint8_t **y, uint8_t **u, uint8_t **v,
-                         int *stride_y, int *stride_uv) {
+void sr_renderer_get_rgba(SRRenderer *renderer,
+                          const uint8_t **rgba_data,
+                          int *stride) {
     if (!renderer) {
-        *y = *u = *v = NULL;
-        *stride_y = *stride_uv = 0;
+        *rgba_data = NULL;
+        *stride = 0;
         return;
     }
 
-    *y = renderer->yuv_y;
-    *u = renderer->yuv_u;
-    *v = renderer->yuv_v;
-    *stride_y = renderer->yuv_stride_y;
-    *stride_uv = renderer->yuv_stride_uv;
+    *rgba_data = renderer->frame.data;
+    *stride = renderer->frame.stride;
 }
 
 void sr_renderer_get_size(SRRenderer *renderer, int *width, int *height) {

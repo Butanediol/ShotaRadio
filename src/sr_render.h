@@ -9,7 +9,6 @@
 #include <shotaradio/shotaradio.h>
 #include <stdint.h>
 #include <stdbool.h>
-struct SwsContext;
 
 /* ===== Frame Buffer ===== */
 
@@ -27,13 +26,6 @@ typedef struct SRRenderer {
     /* Output frame buffer (RGBA) */
     SRFrameBuffer frame;
 
-    /* YUV420p output planes */
-    uint8_t *yuv_y;
-    uint8_t *yuv_u;
-    uint8_t *yuv_v;
-    int yuv_stride_y;
-    int yuv_stride_uv;
-    struct SwsContext *sws_ctx;
     uint8_t *base_rgba;
     uint8_t *overlay_rgba;
     int overlay_x;
@@ -131,18 +123,15 @@ void sr_renderer_set_position(SRRenderer *renderer, int64_t position_ms, int64_t
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars);
 
 /**
- * Get the rendered frame as YUV420p.
+ * Get the rendered frame as RGBA.
  *
  * @param renderer Renderer instance
- * @param y Output: Y plane pointer
- * @param u Output: U plane pointer
- * @param v Output: V plane pointer
- * @param stride_y Output: Y plane stride
- * @param stride_uv Output: U/V plane stride
+ * @param rgba_data Output: RGBA frame data pointer
+ * @param stride Output: Row stride in bytes
  */
-void sr_renderer_get_yuv(SRRenderer *renderer,
-                         uint8_t **y, uint8_t **u, uint8_t **v,
-                         int *stride_y, int *stride_uv);
+void sr_renderer_get_rgba(SRRenderer *renderer,
+                          const uint8_t **rgba_data,
+                          int *stride);
 
 /**
  * Get frame dimensions.

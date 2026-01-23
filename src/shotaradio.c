@@ -467,13 +467,13 @@ SRError sr_radio_run(SRRadio *radio) {
             const float *bars = sr_spectrum_get_bars(radio->spectrum);
             sr_renderer_draw_frame(radio->renderer, bars, radio->config.spectrum_bars);
 
-            /* Get YUV data */
-            uint8_t *y, *u, *v;
-            int stride_y, stride_uv;
-            sr_renderer_get_yuv(radio->renderer, &y, &u, &v, &stride_y, &stride_uv);
+            /* Get RGBA data */
+            const uint8_t *rgba_data;
+            int stride;
+            sr_renderer_get_rgba(radio->renderer, &rgba_data, &stride);
 
             /* Write video frame */
-            SRError err = sr_muxer_write_video(radio->muxer, y, u, v, stride_y, stride_uv);
+            SRError err = sr_muxer_write_video(radio->muxer, rgba_data, stride);
             if (err != SR_OK) {
                 SR_LOG_ERROR("Failed to write video frame");
                 break;
