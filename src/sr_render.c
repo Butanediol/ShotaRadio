@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
 
 /* stb_image already defined in sr_audio.c, just need declarations */
 #include "stb_image.h"
@@ -120,59 +122,6 @@ static void blit_alpha(SRFrameBuffer *fb, int dx, int dy,
                 fb->data[dst_idx + 1] = (uint8_t)(g * alpha + fb->data[dst_idx + 1] * (1 - alpha));
                 fb->data[dst_idx + 2] = (uint8_t)(b * alpha + fb->data[dst_idx + 2] * (1 - alpha));
             }
-        }
-    }
-}
-
-/* ===== RGB to YUV420p Conversion ===== */
-
-static void rgb_to_yuv420p(const SRFrameBuffer *rgb,
-                           uint8_t *y, uint8_t *u, uint8_t *v,
-                           int stride_y, int stride_uv) {
-    int width = rgb->width;
-    int height = rgb->height;
-
-    for (int py = 0; py < height; py++) {
-        for (int px = 0; px < width; px++) {
-            int idx = py * rgb->stride + px * rgb->channels;
-            uint8_t r = rgb->data[idx + 0];
-            uint8_t g = rgb->data[idx + 1];
-            uint8_t b = rgb->data[idx + 2];
-
-            /* BT.601 conversion */
-            int yval = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y[py * stride_y + px] = (uint8_t)(yval < 0 ? 0 : (yval > 255 ? 255 : yval));
-        }
-    }
-
-    /* Subsample U and V (2x2 blocks) */
-    for (int py = 0; py < height; py += 2) {
-        for (int px = 0; px < width; px += 2) {
-            int r = 0, g = 0, b = 0;
-            int count = 0;
-
-            for (int dy = 0; dy < 2 && py + dy < height; dy++) {
-                for (int dx = 0; dx < 2 && px + dx < width; dx++) {
-                    int idx = (py + dy) * rgb->stride + (px + dx) * rgb->channels;
-                    r += rgb->data[idx + 0];
-                    g += rgb->data[idx + 1];
-                    b += rgb->data[idx + 2];
-                    count++;
-                }
-            }
-
-            r /= count;
-            g /= count;
-            b /= count;
-
-            int uval = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            int vval = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-
-            int uv_x = px / 2;
-            int uv_y = py / 2;
-
-            u[uv_y * stride_uv + uv_x] = (uint8_t)(uval < 0 ? 0 : (uval > 255 ? 255 : uval));
-            v[uv_y * stride_uv + uv_x] = (uint8_t)(vval < 0 ? 0 : (vval > 255 ? 255 : vval));
         }
     }
 }
@@ -319,6 +268,17 @@ SRRenderer *sr_renderer_create(int width, int height,
         return NULL;
     }
 
+    renderer->sws_ctx = sws_getContext(
+        width, height, AV_PIX_FMT_RGBA,
+        width, height, AV_PIX_FMT_YUV420P,
+        SWS_FAST_BILINEAR, NULL, NULL, NULL
+    );
+    if (!renderer->sws_ctx) {
+        sr_set_error("Failed to create colorspace converter");
+        sr_renderer_destroy(renderer);
+        return NULL;
+    }
+
     /* Copy configuration */
     renderer->layout = *layout;
     renderer->colors = *colors;
@@ -381,6 +341,7 @@ SRRenderer *sr_renderer_create(int width, int height,
 void sr_renderer_destroy(SRRenderer *renderer) {
     if (!renderer) return;
 
+    sws_freeContext(renderer->sws_ctx);
     free(renderer->frame.data);
     free(renderer->yuv_y);
     free(renderer->yuv_u);
@@ -585,8 +546,12 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
     }
 
     /* Convert to YUV420p */
-    rgb_to_yuv420p(fb, renderer->yuv_y, renderer->yuv_u, renderer->yuv_v,
-                   renderer->yuv_stride_y, renderer->yuv_stride_uv);
+    const uint8_t *src_slices[4] = {fb->data, NULL, NULL, NULL};
+    int src_stride[4] = {fb->stride, 0, 0, 0};
+    uint8_t *dst_slices[4] = {renderer->yuv_y, renderer->yuv_u, renderer->yuv_v, NULL};
+    int dst_stride[4] = {renderer->yuv_stride_y, renderer->yuv_stride_uv, renderer->yuv_stride_uv, 0};
+
+    sws_scale(renderer->sws_ctx, src_slices, src_stride, 0, fb->height, dst_slices, dst_stride);
 }
 
 void sr_renderer_get_yuv(SRRenderer *renderer,

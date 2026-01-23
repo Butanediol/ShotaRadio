@@ -9,12 +9,35 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+
+#include <libavutil/error.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/samplefmt.h>
 
 /* Custom I/O callbacks for writing to file descriptor */
 static int write_packet(void *opaque, const uint8_t *buf, int buf_size) {
     int fd = *(int *)opaque;
-    ssize_t written = write(fd, buf, buf_size);
-    return (int)written;
+    int total = 0;
+
+    while (total < buf_size) {
+        ssize_t written = write(fd, buf + total, buf_size - total);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return AVERROR(EAGAIN);
+            }
+            return AVERROR(errno);
+        }
+        if (written == 0) {
+            return AVERROR_EOF;
+        }
+        total += (int)written;
+    }
+
+    return total;
 }
 
 /* ===== Public API ===== */
@@ -83,7 +106,9 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     }
 
     muxer->fmt_ctx->pb = avio_ctx;
-    muxer->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    muxer->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_FLUSH_PACKETS;
+    muxer->fmt_ctx->pb->seekable = 0;
+    muxer->fmt_ctx->max_interleave_delta = 0;
 
     /* Create video stream (raw YUV420p) */
     muxer->video_stream = avformat_new_stream(muxer->fmt_ctx, NULL);
@@ -113,53 +138,10 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->audio_stream->codecpar->codec_id = AV_CODEC_ID_PCM_F32LE;
     muxer->audio_stream->codecpar->format = AV_SAMPLE_FMT_FLT;
     muxer->audio_stream->codecpar->sample_rate = audio_sample_rate;
+    muxer->audio_stream->codecpar->bits_per_coded_sample = 32;
+    muxer->audio_stream->codecpar->block_align = audio_channels * (int)sizeof(float);
     av_channel_layout_default(&muxer->audio_stream->codecpar->ch_layout, audio_channels);
     muxer->audio_stream->time_base = (AVRational){1, audio_sample_rate};
-
-    /* Allocate video frame */
-    muxer->video_frame = av_frame_alloc();
-    if (!muxer->video_frame) {
-        sr_muxer_destroy(muxer);
-        sr_set_error("Failed to allocate video frame");
-        return NULL;
-    }
-
-    muxer->video_frame->format = AV_PIX_FMT_YUV420P;
-    muxer->video_frame->width = video_width;
-    muxer->video_frame->height = video_height;
-
-    /* Manually allocate frame buffers without padding to avoid size mismatch */
-    int y_size = video_width * video_height;
-    int uv_size = (video_width / 2) * (video_height / 2);
-
-    muxer->video_frame->data[0] = av_malloc(y_size);
-    muxer->video_frame->data[1] = av_malloc(uv_size);
-    muxer->video_frame->data[2] = av_malloc(uv_size);
-
-    if (!muxer->video_frame->data[0] || !muxer->video_frame->data[1] || !muxer->video_frame->data[2]) {
-        sr_muxer_destroy(muxer);
-        sr_set_error("Failed to allocate video frame buffer");
-        return NULL;
-    }
-
-    /* Set linesize without padding */
-    muxer->video_frame->linesize[0] = video_width;
-    muxer->video_frame->linesize[1] = video_width / 2;
-    muxer->video_frame->linesize[2] = video_width / 2;
-    muxer->video_frame->buf[0] = NULL;  /* Mark as externally managed */
-
-    /* Allocate audio frame */
-    muxer->audio_frame = av_frame_alloc();
-    if (!muxer->audio_frame) {
-        sr_muxer_destroy(muxer);
-        sr_set_error("Failed to allocate audio frame");
-        return NULL;
-    }
-
-    muxer->audio_frame->format = AV_SAMPLE_FMT_FLT;
-    muxer->audio_frame->sample_rate = audio_sample_rate;
-    av_channel_layout_default(&muxer->audio_frame->ch_layout, audio_channels);
-    /* Frame size will be set per write */
 
     /* Allocate packet */
     muxer->packet = av_packet_alloc();
@@ -168,9 +150,6 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
         sr_set_error("Failed to allocate packet");
         return NULL;
     }
-
-    /* Audio frame size (samples per frame for one video frame) */
-    muxer->audio_frame_size = audio_sample_rate / video_fps;
 
     SR_LOG_DEBUG("Created muxer: %dx%d@%dfps, %dHz %dch audio",
                  video_width, video_height, video_fps,
@@ -201,15 +180,6 @@ void sr_muxer_destroy(SRMuxer *muxer) {
         avformat_free_context(muxer->fmt_ctx);
     }
 
-    /* Free manually allocated video frame buffers */
-    if (muxer->video_frame) {
-        if (muxer->video_frame->data[0]) av_free(muxer->video_frame->data[0]);
-        if (muxer->video_frame->data[1]) av_free(muxer->video_frame->data[1]);
-        if (muxer->video_frame->data[2]) av_free(muxer->video_frame->data[2]);
-    }
-
-    av_frame_free(&muxer->video_frame);
-    av_frame_free(&muxer->audio_frame);
     av_packet_free(&muxer->packet);
 
     free(muxer);
@@ -233,31 +203,17 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
         muxer->header_written = true;
     }
 
-    /* Copy YUV data to frame */
-    for (int row = 0; row < muxer->video_height; row++) {
-        memcpy(muxer->video_frame->data[0] + row * muxer->video_frame->linesize[0],
-               y + row * stride_y,
-               muxer->video_width);
-    }
-
-    for (int row = 0; row < muxer->video_height / 2; row++) {
-        memcpy(muxer->video_frame->data[1] + row * muxer->video_frame->linesize[1],
-               u + row * stride_uv,
-               muxer->video_width / 2);
-        memcpy(muxer->video_frame->data[2] + row * muxer->video_frame->linesize[2],
-               v + row * stride_uv,
-               muxer->video_width / 2);
-    }
-
-    muxer->video_frame->pts = muxer->video_pts++;
-
     /* Create packet from frame data */
     av_packet_unref(muxer->packet);
 
     /* For raw video, pack the frame data into a packet (no padding) */
-    int y_size = muxer->video_width * muxer->video_height;
-    int uv_size = (muxer->video_width / 2) * (muxer->video_height / 2);
-    int total_size = y_size + 2 * uv_size;
+    int total_size = av_image_get_buffer_size(AV_PIX_FMT_YUV420P,
+                                              muxer->video_width,
+                                              muxer->video_height,
+                                              1);
+    if (total_size < 0) {
+        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to compute video buffer size");
+    }
 
     int ret = av_new_packet(muxer->packet, total_size);
     if (ret < 0) {
@@ -265,32 +221,19 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
     }
 
     /* Copy frame data to packet (planar YUV420p, no padding) */
-    uint8_t *dst = muxer->packet->data;
-
-    /* Copy Y plane */
-    for (int row = 0; row < muxer->video_height; row++) {
-        memcpy(dst, muxer->video_frame->data[0] + row * muxer->video_frame->linesize[0],
-               muxer->video_width);
-        dst += muxer->video_width;
-    }
-
-    /* Copy U plane */
-    for (int row = 0; row < muxer->video_height / 2; row++) {
-        memcpy(dst, muxer->video_frame->data[1] + row * muxer->video_frame->linesize[1],
-               muxer->video_width / 2);
-        dst += muxer->video_width / 2;
-    }
-
-    /* Copy V plane */
-    for (int row = 0; row < muxer->video_height / 2; row++) {
-        memcpy(dst, muxer->video_frame->data[2] + row * muxer->video_frame->linesize[2],
-               muxer->video_width / 2);
-        dst += muxer->video_width / 2;
+    const uint8_t *src_data[4] = {y, u, v, NULL};
+    const int src_linesize[4] = {stride_y, stride_uv, stride_uv, 0};
+    ret = av_image_copy_to_buffer(muxer->packet->data, total_size,
+                                  src_data, src_linesize,
+                                  AV_PIX_FMT_YUV420P,
+                                  muxer->video_width, muxer->video_height, 1);
+    if (ret < 0) {
+        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to pack video frame");
     }
 
     muxer->packet->stream_index = muxer->video_stream->index;
-    muxer->packet->pts = muxer->video_frame->pts;
-    muxer->packet->dts = muxer->video_frame->pts;
+    muxer->packet->pts = muxer->video_pts++;
+    muxer->packet->dts = muxer->packet->pts;
     muxer->packet->duration = 1;
 
     /* Rescale timestamps from {1, fps} to the stream's actual time_base */
@@ -326,37 +269,16 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
         muxer->header_written = true;
     }
 
-    /* Set up audio frame */
-    /* Free previous buffer if any */
-    av_frame_unref(muxer->audio_frame);
-
-    /* Reconfigure frame (unref clears these) */
-    muxer->audio_frame->nb_samples = num_frames;
-    muxer->audio_frame->format = AV_SAMPLE_FMT_FLT;
-    muxer->audio_frame->sample_rate = muxer->audio_sample_rate;
-
-    /* Uninit channel layout before copying to prevent memory leak */
-    av_channel_layout_uninit(&muxer->audio_frame->ch_layout);
-    av_channel_layout_copy(&muxer->audio_frame->ch_layout, &muxer->audio_stream->codecpar->ch_layout);
-
-    int ret = av_frame_get_buffer(muxer->audio_frame, 0);
-    if (ret < 0) {
-        return sr_set_error_code(SR_ERROR_OUT_OF_MEMORY, "Failed to allocate audio buffer");
-    }
-
-    /* Copy interleaved samples to frame */
-    memcpy(muxer->audio_frame->data[0], samples,
-           num_frames * muxer->audio_channels * sizeof(float));
-
-    muxer->audio_frame->pts = muxer->audio_pts;
-    muxer->audio_pts += num_frames;
-
     /* Create packet */
     av_packet_unref(muxer->packet);
 
-    int data_size = num_frames * muxer->audio_channels * sizeof(float);
+    int data_size = av_samples_get_buffer_size(NULL, muxer->audio_channels,
+                                               num_frames, AV_SAMPLE_FMT_FLT, 1);
+    if (data_size < 0) {
+        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to compute audio buffer size");
+    }
 
-    ret = av_new_packet(muxer->packet, data_size);
+    int ret = av_new_packet(muxer->packet, data_size);
     if (ret < 0) {
         return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate audio packet");
     }
@@ -364,9 +286,14 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
     memcpy(muxer->packet->data, samples, data_size);
 
     muxer->packet->stream_index = muxer->audio_stream->index;
-    muxer->packet->pts = muxer->audio_frame->pts;
-    muxer->packet->dts = muxer->audio_frame->pts;
+    muxer->packet->pts = muxer->audio_pts;
+    muxer->packet->dts = muxer->audio_pts;
     muxer->packet->duration = num_frames;
+    muxer->audio_pts += num_frames;
+
+    /* Rescale timestamps from {1, sample_rate} to the stream's actual time_base */
+    AVRational sample_timebase = {1, muxer->audio_sample_rate};
+    av_packet_rescale_ts(muxer->packet, sample_timebase, muxer->audio_stream->time_base);
 
     /* Use interleaved writes for realtime (A/V sync), non-interleaved for max speed */
     if (muxer->realtime) {

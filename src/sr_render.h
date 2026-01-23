@@ -9,6 +9,7 @@
 #include <shotaradio/shotaradio.h>
 #include <stdint.h>
 #include <stdbool.h>
+struct SwsContext;
 
 /* ===== Frame Buffer ===== */
 
@@ -32,6 +33,7 @@ typedef struct SRRenderer {
     uint8_t *yuv_v;
     int yuv_stride_y;
     int yuv_stride_uv;
+    struct SwsContext *sws_ctx;
 
     /* Configuration */
     SRLayout layout;

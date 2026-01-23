@@ -20,18 +20,15 @@ typedef struct SRMuxer {
     AVStream *video_stream;
     AVStream *audio_stream;
 
-    /* Video frame (YUV420p) */
-    AVFrame *video_frame;
+    /* Video (YUV420p) */
     int video_width;
     int video_height;
     int video_fps;
     int64_t video_pts;
 
-    /* Audio frame (float planar) */
-    AVFrame *audio_frame;
+    /* Audio (float interleaved) */
     int audio_sample_rate;
     int audio_channels;
-    int audio_frame_size;
     int64_t audio_pts;
 
     /* Packet for writing */
