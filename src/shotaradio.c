@@ -357,6 +357,12 @@ static bool load_next_track(SRRadio *radio) {
 
 /* ===== Playback Control ===== */
 
+static inline int64_t sr_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
 SRError sr_radio_run(SRRadio *radio) {
     if (!radio) {
         return sr_set_error_code(SR_ERROR_INVALID_ARGUMENT, "Invalid radio");
@@ -382,14 +388,24 @@ SRError sr_radio_run(SRRadio *radio) {
     int samples_per_frame = radio->config.audio_sample_rate / radio->config.video_fps;
 
     /* Frame timing for realtime mode */
-    struct timespec frame_start, frame_end, sleep_time;
-    long frame_duration_ns = 1000000000L / radio->config.video_fps;  /* nanoseconds per frame */
+    int64_t frame_duration_ns = 1000000000LL / radio->config.video_fps;
+    int64_t start_ns = 0;
+    int64_t frame_index = 0;
+    struct timespec sleep_time;
+
+    if (radio->config.realtime) {
+        start_ns = sr_now_ns();
+    }
 
     /* Main loop */
     while (radio->running) {
-        /* Record frame start time if in realtime mode */
+        bool skip_video = false;
         if (radio->config.realtime) {
-            clock_gettime(CLOCK_MONOTONIC, &frame_start);
+            int64_t now_ns = sr_now_ns();
+            int64_t target_ns = start_ns + frame_index * frame_duration_ns;
+            if (now_ns - target_ns > frame_duration_ns) {
+                skip_video = true;
+            }
         }
 
         /* Check for skip request */
@@ -435,27 +451,31 @@ SRError sr_radio_run(SRRadio *radio) {
             total_samples = radio->audio_buffer_size;
         }
 
-        /* Analyze spectrum */
-        sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);
+        if (!skip_video) {
+            /* Analyze spectrum */
+            sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);
 
-        /* Render frame */
-        const float *bars = sr_spectrum_get_bars(radio->spectrum);
-        sr_renderer_draw_frame(radio->renderer, bars, radio->config.spectrum_bars);
+            /* Render frame */
+            const float *bars = sr_spectrum_get_bars(radio->spectrum);
+            sr_renderer_draw_frame(radio->renderer, bars, radio->config.spectrum_bars);
 
-        /* Get YUV data */
-        uint8_t *y, *u, *v;
-        int stride_y, stride_uv;
-        sr_renderer_get_yuv(radio->renderer, &y, &u, &v, &stride_y, &stride_uv);
+            /* Get YUV data */
+            uint8_t *y, *u, *v;
+            int stride_y, stride_uv;
+            sr_renderer_get_yuv(radio->renderer, &y, &u, &v, &stride_y, &stride_uv);
 
-        /* Write video frame */
-        SRError err = sr_muxer_write_video(radio->muxer, y, u, v, stride_y, stride_uv);
-        if (err != SR_OK) {
-            SR_LOG_ERROR("Failed to write video frame");
-            break;
+            /* Write video frame */
+            SRError err = sr_muxer_write_video(radio->muxer, y, u, v, stride_y, stride_uv);
+            if (err != SR_OK) {
+                SR_LOG_ERROR("Failed to write video frame");
+                break;
+            }
+        } else {
+            sr_muxer_skip_video(radio->muxer, 1);
         }
 
         /* Write audio samples */
-        err = sr_muxer_write_audio(radio->muxer, radio->audio_buffer, samples_per_frame);
+        SRError err = sr_muxer_write_audio(radio->muxer, radio->audio_buffer, samples_per_frame);
         if (err != SR_OK) {
             SR_LOG_ERROR("Failed to write audio frame");
             break;
@@ -463,17 +483,13 @@ SRError sr_radio_run(SRRadio *radio) {
 
         /* Frame pacing for realtime mode */
         if (radio->config.realtime) {
-            clock_gettime(CLOCK_MONOTONIC, &frame_end);
-
-            /* Calculate elapsed time in nanoseconds */
-            long elapsed_ns = (frame_end.tv_sec - frame_start.tv_sec) * 1000000000L +
-                             (frame_end.tv_nsec - frame_start.tv_nsec);
-
-            /* Sleep for remaining time if we're ahead of schedule */
-            long sleep_ns = frame_duration_ns - elapsed_ns;
+            frame_index++;
+            int64_t next_ns = start_ns + frame_index * frame_duration_ns;
+            int64_t now_ns = sr_now_ns();
+            int64_t sleep_ns = next_ns - now_ns;
             if (sleep_ns > 0) {
-                sleep_time.tv_sec = sleep_ns / 1000000000L;
-                sleep_time.tv_nsec = sleep_ns % 1000000000L;
+                sleep_time.tv_sec = sleep_ns / 1000000000LL;
+                sleep_time.tv_nsec = sleep_ns % 1000000000LL;
                 nanosleep(&sleep_time, NULL);
             }
         }

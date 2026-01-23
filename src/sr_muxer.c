@@ -13,7 +13,9 @@
 
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
+#include <libavutil/channel_layout.h>
 
 /* Custom I/O callbacks for writing to file descriptor */
 static int write_packet(void *opaque, const uint8_t *buf, int buf_size) {
@@ -123,8 +125,11 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->video_stream->codecpar->format = AV_PIX_FMT_YUV420P;
     muxer->video_stream->codecpar->width = video_width;
     muxer->video_stream->codecpar->height = video_height;
+    muxer->video_stream->codecpar->color_range = AVCOL_RANGE_MPEG;
     muxer->video_stream->codecpar->codec_tag = MKTAG('I','4','2','0');  /* YUV420P codec tag */
     muxer->video_stream->time_base = (AVRational){1, video_fps};
+    muxer->video_stream->avg_frame_rate = (AVRational){video_fps, 1};
+    muxer->video_stream->r_frame_rate = (AVRational){video_fps, 1};
 
     /* Create audio stream (PCM float) */
     muxer->audio_stream = avformat_new_stream(muxer->fmt_ctx, NULL);
@@ -141,6 +146,9 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->audio_stream->codecpar->bits_per_coded_sample = 32;
     muxer->audio_stream->codecpar->block_align = audio_channels * (int)sizeof(float);
     av_channel_layout_default(&muxer->audio_stream->codecpar->ch_layout, audio_channels);
+#if FF_API_OLD_CHANNEL_LAYOUT
+    muxer->audio_stream->codecpar->channel_layout = av_get_default_channel_layout(audio_channels);
+#endif
     muxer->audio_stream->time_base = (AVRational){1, audio_sample_rate};
 
     /* Allocate packet */
@@ -308,6 +316,11 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
     }
 
     return SR_OK;
+}
+
+void sr_muxer_skip_video(SRMuxer *muxer, int frames) {
+    if (!muxer || frames <= 0) return;
+    muxer->video_pts += frames;
 }
 
 SRError sr_muxer_flush(SRMuxer *muxer) {

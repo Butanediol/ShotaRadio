@@ -91,6 +91,14 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
 SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frames);
 
 /**
+ * Advance video PTS without writing a frame (drop).
+ *
+ * @param muxer Muxer instance
+ * @param frames Number of frames to skip
+ */
+void sr_muxer_skip_video(SRMuxer *muxer, int frames);
+
+/**
  * Flush any remaining data and write trailer.
  *
  * @param muxer Muxer instance

@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <getopt.h>
 #include <unistd.h>
+#include <libavutil/log.h>
 
 /* Global radio instance for signal handler */
 static SRRadio *g_radio = NULL;
@@ -219,6 +220,8 @@ int main(int argc, char *argv[]) {
     }
 
     /* Create config */
+    av_log_set_level(verbose ? AV_LOG_WARNING : AV_LOG_ERROR);
+
     SRConfig config = sr_config_default();
     config.video_width = width;
     config.video_height = height;
