@@ -228,10 +228,8 @@ void sr_radio_destroy(SRRadio *radio) {
     free(radio->audio_buffer);
     free((void *)radio->config.font_path);
 
-    /* Free cover data in current_track if we copied it */
-    if (radio->current_track.cover_data) {
-        free(radio->current_track.cover_data);
-    }
+    /* Note: cover_data is owned by the audio decoder and was already freed
+     * by sr_audio_decoder_destroy() above. Don't free it here. */
 
     free(radio);
 }
