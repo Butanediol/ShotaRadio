@@ -163,6 +163,7 @@ void sr_playlist_destroy(SRPlaylist *playlist) {
     }
     free(playlist->tracks);
     free(playlist->play_order);
+    free(playlist->source_dir);
     free(playlist);
 }
 
@@ -179,6 +180,11 @@ int sr_playlist_add(SRPlaylist *playlist, const char *filepath) {
 
 int sr_playlist_add_directory(SRPlaylist *playlist, const char *dirpath, bool recursive) {
     if (!playlist || !dirpath) return -1;
+
+    /* Store source directory for later rescanning */
+    free(playlist->source_dir);
+    playlist->source_dir = strdup(dirpath);
+    playlist->source_recursive = recursive;
 
     int added = scan_directory(playlist, dirpath, recursive, 0);
 
@@ -274,4 +280,33 @@ bool sr_playlist_has_next(SRPlaylist *playlist) {
     }
 
     return playlist->current_index < playlist->count - 1;
+}
+
+int sr_playlist_rescan(SRPlaylist *playlist) {
+    if (!playlist || !playlist->source_dir) {
+        return -1;
+    }
+
+    SR_LOG_INFO("Rescanning directory: %s", playlist->source_dir);
+
+    /* Clear existing tracks but keep source_dir */
+    for (int i = 0; i < playlist->count; i++) {
+        free(playlist->tracks[i]);
+        playlist->tracks[i] = NULL;
+    }
+    playlist->count = 0;
+
+    free(playlist->play_order);
+    playlist->play_order = NULL;
+    playlist->current_index = 0;
+
+    /* Rescan the directory */
+    int added = scan_directory(playlist, playlist->source_dir, playlist->source_recursive, 0);
+
+    if (added > 0) {
+        rebuild_play_order(playlist);
+    }
+
+    SR_LOG_INFO("Rescan complete: %d tracks found", added);
+    return added;
 }

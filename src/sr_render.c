@@ -383,7 +383,13 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     int max_y = 0;
     bool has_overlay = false;
 
-    if (renderer->cover_resized && renderer->cover_actual_width > 0) {
+    /* Calculate text positions relative to cover */
+    int text_gap = 20;  /* Gap between text and cover */
+    int title_x, title_y, artist_x, artist_y;
+    bool has_cover = renderer->cover_resized && renderer->cover_actual_width > 0;
+
+    if (has_cover) {
+        /* Blit cover */
         blit_rgba_overwrite(&overlay, renderer->cover_actual_x, renderer->cover_actual_y,
                             renderer->cover_resized,
                             renderer->cover_actual_width, renderer->cover_actual_height,
@@ -392,29 +398,46 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
                       renderer->cover_actual_x, renderer->cover_actual_y,
                       renderer->cover_actual_width, renderer->cover_actual_height);
         has_overlay = true;
+
+        /* Position text to the left of cover, right-aligned */
+        /* Calculate vertical center of text block relative to cover */
+        int text_block_height = renderer->title_height +
+                                (renderer->artist_height > 0 ? text_gap + renderer->artist_height : 0);
+        int text_block_top = renderer->cover_actual_y +
+                             (renderer->cover_actual_height - text_block_height) / 2;
+
+        /* Title: right-aligned, ends before cover starts */
+        title_x = renderer->cover_actual_x - text_gap - renderer->title_width;
+        title_y = text_block_top;
+
+        /* Artist: right-aligned, below title */
+        artist_x = renderer->cover_actual_x - text_gap - renderer->artist_width;
+        artist_y = title_y + renderer->title_height + text_gap;
+    } else {
+        /* Fallback: use layout positions (centered) */
+        title_x = renderer->layout.title_x - renderer->title_width / 2;
+        title_y = renderer->layout.title_y;
+        artist_x = renderer->layout.artist_x - renderer->artist_width / 2;
+        artist_y = renderer->layout.artist_y;
     }
 
     if (renderer->title_bitmap) {
-        int text_x = renderer->layout.title_x - renderer->title_width / 2;
-        int text_y = renderer->layout.title_y;
-        blit_alpha_to_rgba(&overlay, text_x, text_y,
+        blit_alpha_to_rgba(&overlay, title_x, title_y,
                            renderer->title_bitmap,
                            renderer->title_width, renderer->title_height,
                            renderer->colors.text);
         update_bounds(&min_x, &min_y, &max_x, &max_y,
-                      text_x, text_y, renderer->title_width, renderer->title_height);
+                      title_x, title_y, renderer->title_width, renderer->title_height);
         has_overlay = true;
     }
 
     if (renderer->artist_bitmap) {
-        int text_x = renderer->layout.artist_x - renderer->artist_width / 2;
-        int text_y = renderer->layout.artist_y;
-        blit_alpha_to_rgba(&overlay, text_x, text_y,
+        blit_alpha_to_rgba(&overlay, artist_x, artist_y,
                            renderer->artist_bitmap,
                            renderer->artist_width, renderer->artist_height,
                            renderer->colors.text);
         update_bounds(&min_x, &min_y, &max_x, &max_y,
-                      text_x, text_y, renderer->artist_width, renderer->artist_height);
+                      artist_x, artist_y, renderer->artist_width, renderer->artist_height);
         has_overlay = true;
     }
 

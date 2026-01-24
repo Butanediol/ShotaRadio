@@ -55,22 +55,24 @@ struct SRRadio {
 SRLayout sr_layout_default(int width, int height) {
     SRLayout layout = {0};
 
-    /* Cover art: centered, aspect ratio preserved */
-    layout.cover_max_width = width * 3 / 5;   /* 60% of screen width max */
-    layout.cover_max_height = height * 3 / 5; /* 60% of screen height max */
-    layout.cover_x = width / 2;               /* Horizontal center point */
-    layout.cover_y = height / 3;              /* Upper-center vertical position */
-    layout.cover_size = height / 2;           /* Legacy field, kept for compatibility */
+    /* Cover art: top-right corner, 1/4 of screen height, aspect ratio preserved */
+    int cover_height = height / 4;
+    int margin = height / 20;  /* Margin from screen edges */
+    layout.cover_max_width = width / 2;       /* Max width to leave room for text on left */
+    layout.cover_max_height = cover_height;
+    layout.cover_x = width - margin - cover_height / 2;  /* Right side, assuming square-ish cover */
+    layout.cover_y = margin + cover_height / 2;          /* Top area with margin */
+    layout.cover_size = cover_height;                    /* Legacy field */
 
-    /* Title: centered below cover */
-    layout.title_x = width / 2;               /* Horizontal center */
-    layout.title_y = height * 2 / 3;          /* Below cover area */
-    layout.title_font_size = height / 20.0f;
+    /* Title/Artist: positioned to the left of cover (computed dynamically in renderer) */
+    /* These values are fallback positions if cover is not available */
+    layout.title_x = width / 2;
+    layout.title_y = margin + cover_height / 3;
+    layout.title_font_size = height / 25.0f;
 
-    /* Artist: centered below title */
-    layout.artist_x = width / 2;              /* Horizontal center */
-    layout.artist_y = layout.title_y + (int)(layout.title_font_size * 1.8f);
-    layout.artist_font_size = height / 28.0f;
+    layout.artist_x = width / 2;
+    layout.artist_y = margin + cover_height * 2 / 3;
+    layout.artist_font_size = height / 35.0f;
 
     /* Spectrum: full-screen background */
     layout.spectrum_x = 0;
@@ -314,6 +316,14 @@ static bool load_next_track(SRRadio *radio) {
         filepath = sr_playlist_current(radio->playlist);
     } else {
         filepath = sr_playlist_next(radio->playlist);
+    }
+
+    if (!filepath) {
+        /* Playlist exhausted - try rescanning the directory */
+        int count = sr_playlist_rescan(radio->playlist);
+        if (count > 0) {
+            filepath = sr_playlist_current(radio->playlist);
+        }
     }
 
     if (!filepath) {

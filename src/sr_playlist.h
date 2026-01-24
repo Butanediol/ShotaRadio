@@ -20,6 +20,10 @@ typedef struct SRPlaylist {
 
     bool shuffle;
     bool repeat;
+
+    /* Source directory for rescanning */
+    char *source_dir;     /* Directory path (NULL if tracks added individually) */
+    bool source_recursive;
 } SRPlaylist;
 
 /**
@@ -116,5 +120,14 @@ const char *sr_playlist_next(SRPlaylist *playlist);
  * @return true if more tracks available
  */
 bool sr_playlist_has_next(SRPlaylist *playlist);
+
+/**
+ * Rescan the source directory and rebuild the playlist.
+ * Only works if the playlist was populated via sr_playlist_add_directory.
+ *
+ * @param playlist Playlist instance
+ * @return Number of tracks after rescan, or -1 if no source directory
+ */
+int sr_playlist_rescan(SRPlaylist *playlist);
 
 #endif /* SR_PLAYLIST_H */
