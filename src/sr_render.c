@@ -148,6 +148,42 @@ static void blit_alpha_to_rgba(SRFrameBuffer *fb, int dx, int dy,
 
 /* ===== Text Rendering ===== */
 
+/* Decode one UTF-8 character from string, return codepoint and advance pointer */
+static int utf8_decode(const char **p) {
+    const unsigned char *s = (const unsigned char *)*p;
+    int c = *s;
+
+    if (c < 0x80) {
+        /* ASCII (0xxxxxxx) */
+        (*p)++;
+        return c;
+    } else if ((c & 0xE0) == 0xC0) {
+        /* 2-byte sequence (110xxxxx 10xxxxxx) */
+        c = ((c & 0x1F) << 6) | (s[1] & 0x3F);
+        (*p) += 2;
+        return c;
+    } else if ((c & 0xF0) == 0xE0) {
+        /* 3-byte sequence (1110xxxx 10xxxxxx 10xxxxxx) */
+        c = ((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        (*p) += 3;
+        return c;
+    } else if ((c & 0xF8) == 0xF0) {
+        /* 4-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx) */
+        c = ((c & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        (*p) += 4;
+        return c;
+    }
+
+    /* Invalid UTF-8, skip byte */
+    (*p)++;
+    return 0xFFFD;  /* Unicode replacement character */
+}
+
+/* Peek at next UTF-8 codepoint without advancing pointer */
+static int utf8_peek(const char *p) {
+    return utf8_decode(&p);
+}
+
 static uint8_t *render_text(stbtt_fontinfo *font, float scale,
                             const char *text,
                             int *out_width, int *out_height) {
@@ -167,14 +203,16 @@ static uint8_t *render_text(stbtt_fontinfo *font, float scale,
 
     /* Calculate total width */
     float total_width = 0;
-    for (const char *p = text; *p; p++) {
+    for (const char *p = text; *p; ) {
+        int c = utf8_decode(&p);
         int advance, lsb;
-        stbtt_GetCodepointHMetrics(font, (unsigned char)*p, &advance, &lsb);
+        stbtt_GetCodepointHMetrics(font, c, &advance, &lsb);
         total_width += advance * scale;
 
         /* Kerning */
-        if (*(p + 1)) {
-            total_width += stbtt_GetCodepointKernAdvance(font, *p, *(p + 1)) * scale;
+        if (*p) {
+            int next_c = utf8_peek(p);
+            total_width += stbtt_GetCodepointKernAdvance(font, c, next_c) * scale;
         }
     }
 
@@ -195,8 +233,8 @@ static uint8_t *render_text(stbtt_fontinfo *font, float scale,
 
     /* Render glyphs */
     float x = 0;
-    for (const char *p = text; *p; p++) {
-        int c = (unsigned char)*p;
+    for (const char *p = text; *p; ) {
+        int c = utf8_decode(&p);
 
         int x0, y0, x1, y1;
         stbtt_GetCodepointBitmapBox(font, c, scale, scale, &x0, &y0, &x1, &y1);
@@ -238,8 +276,9 @@ static uint8_t *render_text(stbtt_fontinfo *font, float scale,
         stbtt_GetCodepointHMetrics(font, c, &advance, &lsb);
         x += advance * scale;
 
-        if (*(p + 1)) {
-            x += stbtt_GetCodepointKernAdvance(font, c, *(p + 1)) * scale;
+        if (*p) {
+            int next_c = utf8_peek(p);
+            x += stbtt_GetCodepointKernAdvance(font, c, next_c) * scale;
         }
     }
 
