@@ -1,0 +1,215 @@
+name: Release Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux Binary
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            pkg-config \
+            libfftw3-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libx264-dev \
+            libx265-dev \
+            libvpx-dev \
+            libopus-dev \
+            libvorbis-dev \
+            libmp3lame-dev \
+            libfdk-aac-dev \
+            libaom-dev \
+            libdav1d-dev \
+            libsvtav1enc-dev \
+            libass-dev \
+            libfreetype-dev \
+            libva-dev \
+            libvdpau-dev \
+            libdrm-dev \
+            libssl-dev \
+            zlib1g-dev \
+            libbz2-dev \
+            liblzma-dev \
+            libxml2-dev \
+            libsoxr-dev \
+            libspeex-dev \
+            libtheora-dev \
+            libwebp-dev \
+            libopencore-amrnb-dev \
+            libopencore-amrwb-dev \
+            libshine-dev \
+            libsnappy-dev \
+            libtwolame-dev \
+            libzvbi-dev \
+            libbluray-dev \
+            libgme-dev \
+            libopenmpt-dev \
+            libbs2b-dev \
+            libcaca-dev \
+            libcdio-paranoia-dev \
+            libcodec2-dev \
+            libflite1 \
+            libgnutls28-dev \
+            libjack-dev \
+            libmysofa-dev \
+            libpulse-dev \
+            librubberband-dev \
+            libvidstab-dev \
+            libzimg-dev \
+            libzmq3-dev \
+            libxvidcore-dev \
+            libnuma-dev \
+            libsrt-gnutls-dev \
+            libssh-dev \
+            libogg-dev \
+            librav1e-dev \
+            librabbitmq-dev \
+            librist-dev \
+            libplacebo-dev \
+            libshaderc-dev \
+            libvulkan-dev \
+            glslang-dev \
+            ocl-icd-opencl-dev \
+            librsvg2-dev \
+            libgdk-pixbuf-2.0-dev \
+            libcairo2-dev \
+            libgsm1-dev \
+            libjxl-dev \
+            libopenjp2-7-dev \
+            libvpl-dev \
+            libchromaprint-dev || true
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSHOTARADIO_BUILD_CLI=ON \
+            -DSHOTARADIO_BUILD_EXAMPLES=OFF \
+            -DSHOTARADIO_STATIC_DEPS=ON
+
+      - name: Build
+        run: cmake --build build --target shotaradio-cli
+
+      - name: Show binary info
+        run: |
+          file build/shotaradio-cli
+          ldd build/shotaradio-cli
+
+      - name: Strip binary
+        run: strip build/shotaradio-cli
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shotaradio-linux-x86_64
+          path: build/shotaradio-cli
+
+  build-windows:
+    name: Build Windows Binary
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install MXE dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake autopoint bash bison bzip2 flex g++ \
+            g++-multilib gettext git gperf intltool libc6-dev-i386 \
+            libgdk-pixbuf2.0-dev libltdl-dev libgl-dev libpcre3-dev \
+            libssl-dev libtool-bin libxml-parser-perl lzip make \
+            openssl p7zip-full patch perl python3 python3-mako \
+            python3-packaging python-is-python3 ruby sed \
+            unzip wget xz-utils
+
+      - name: Cache MXE
+        uses: actions/cache@v4
+        id: cache-mxe
+        with:
+          path: /opt/mxe
+          key: mxe-ffmpeg-fftw-x86_64-v1
+
+      - name: Build MXE with dependencies
+        if: steps.cache-mxe.outputs.cache-hit != 'true'
+        run: |
+          sudo git clone https://github.com/mxe/mxe.git /opt/mxe
+          cd /opt/mxe
+          sudo make MXE_TARGETS='x86_64-w64-mingw32.static' \
+            cc cmake ffmpeg fftw -j$(nproc) JOBS=$(nproc)
+
+      - name: Configure CMake (cross-compile)
+        run: |
+          export PATH="/opt/mxe/usr/bin:$PATH"
+          x86_64-w64-mingw32.static-cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSHOTARADIO_BUILD_CLI=ON \
+            -DSHOTARADIO_BUILD_EXAMPLES=OFF
+
+      - name: Build
+        run: |
+          export PATH="/opt/mxe/usr/bin:$PATH"
+          cmake --build build --target shotaradio-cli
+
+      - name: Strip binary
+        run: |
+          export PATH="/opt/mxe/usr/bin:$PATH"
+          x86_64-w64-mingw32.static-strip build/shotaradio-cli.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shotaradio-windows-x86_64
+          path: build/shotaradio-cli.exe
+
+  release:
+    name: Create Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: shotaradio-linux-x86_64
+          path: linux/
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: shotaradio-windows-x86_64
+          path: windows/
+
+      - name: Prepare release files
+        run: |
+          mv linux/shotaradio-cli shotaradio-cli-linux-x86_64
+          mv windows/shotaradio-cli.exe shotaradio-cli-windows-x86_64.exe
+          chmod +x shotaradio-cli-linux-x86_64
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            shotaradio-cli-linux-x86_64
+            shotaradio-cli-windows-x86_64.exe
+          generate_release_notes: true
