@@ -23,6 +23,7 @@ typedef struct SRMuxer {
     int video_width;
     int video_height;
     int video_fps;
+    int video_frame_size;
     int64_t video_pts;
 
     /* Audio (float interleaved) */

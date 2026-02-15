@@ -33,7 +33,7 @@ Download these packages from your distro's package manager.
 ## Building
 
 ```bash
-cmake -B build
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 

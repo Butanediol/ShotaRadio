@@ -30,29 +30,62 @@ static inline uint8_t color_a(uint32_t c) { return (c >> 24) & 0xFF; }
 /* ===== Drawing Primitives ===== */
 
 static void fill_rect(SRFrameBuffer *fb, int x, int y, int w, int h, uint32_t color) {
+    if (!fb || !fb->data || w <= 0 || h <= 0) {
+        return;
+    }
+
+    int x0 = x;
+    int y0 = y;
+    int x1 = x + w;
+    int y1 = y + h;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->width) x1 = fb->width;
+    if (y1 > fb->height) y1 = fb->height;
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
     uint8_t r = color_r(color);
     uint8_t g = color_g(color);
     uint8_t b = color_b(color);
     uint8_t a = color_a(color);
+    int channels = fb->channels;
 
-    for (int py = y; py < y + h && py < fb->height; py++) {
-        if (py < 0) continue;
-        for (int px = x; px < x + w && px < fb->width; px++) {
-            if (px < 0) continue;
-            int idx = (py * fb->stride) + (px * fb->channels);
+    if (a == 0) {
+        return;
+    }
 
-            if (a == 255) {
-                fb->data[idx + 0] = r;
-                fb->data[idx + 1] = g;
-                fb->data[idx + 2] = b;
-                if (fb->channels == 4) fb->data[idx + 3] = 255;
-            } else if (a > 0) {
-                /* Alpha blend */
-                float alpha = a / 255.0f;
-                fb->data[idx + 0] = (uint8_t)(r * alpha + fb->data[idx + 0] * (1 - alpha));
-                fb->data[idx + 1] = (uint8_t)(g * alpha + fb->data[idx + 1] * (1 - alpha));
-                fb->data[idx + 2] = (uint8_t)(b * alpha + fb->data[idx + 2] * (1 - alpha));
+    int width = x1 - x0;
+
+    if (a == 255) {
+        for (int py = y0; py < y1; py++) {
+            uint8_t *dst = fb->data + py * fb->stride + x0 * channels;
+            for (int px = 0; px < width; px++) {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                if (channels == 4) {
+                    dst[3] = 255;
+                }
+                dst += channels;
             }
+        }
+        return;
+    }
+
+    int alpha = a;
+    int inv_alpha = 255 - alpha;
+
+    for (int py = y0; py < y1; py++) {
+        uint8_t *dst = fb->data + py * fb->stride + x0 * channels;
+        for (int px = 0; px < width; px++) {
+            dst[0] = (uint8_t)((r * alpha + dst[0] * inv_alpha + 127) / 255);
+            dst[1] = (uint8_t)((g * alpha + dst[1] * inv_alpha + 127) / 255);
+            dst[2] = (uint8_t)((b * alpha + dst[2] * inv_alpha + 127) / 255);
+            dst += channels;
         }
     }
 }

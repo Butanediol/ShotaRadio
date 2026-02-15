@@ -56,13 +56,21 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->video_width = video_width;
     muxer->video_height = video_height;
     muxer->video_fps = video_fps;
+    muxer->video_frame_size = av_image_get_buffer_size(
+        AV_PIX_FMT_RGBA, video_width, video_height, 1
+    );
+    if (muxer->video_frame_size <= 0) {
+        sr_set_error("Failed to compute video frame size");
+        free(muxer);
+        return NULL;
+    }
     muxer->audio_sample_rate = audio_sample_rate;
     muxer->audio_channels = audio_channels;
     muxer->output_fd = output_fd;
     muxer->realtime = realtime;
 
-    /* Allocate custom I/O buffer */
-    size_t io_buffer_size = 32768;
+    /* Allocate custom I/O buffer (larger for non-realtime throughput) */
+    size_t io_buffer_size = realtime ? 32768 : (1024 * 1024);
     uint8_t *io_buffer = av_malloc(io_buffer_size);
     if (!io_buffer) {
         sr_set_error("Failed to allocate I/O buffer");
@@ -108,7 +116,10 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     }
 
     muxer->fmt_ctx->pb = avio_ctx;
-    muxer->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_FLUSH_PACKETS;
+    muxer->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (realtime) {
+        muxer->fmt_ctx->flags |= AVFMT_FLAG_FLUSH_PACKETS;
+    }
     muxer->fmt_ctx->pb->seekable = 0;
     muxer->fmt_ctx->max_interleave_delta = 0;
 
@@ -210,48 +221,54 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
         muxer->header_written = true;
     }
 
-    /* Create packet from frame data */
-    av_packet_unref(muxer->packet);
+    int ret;
+    int expected_stride = muxer->video_width * 4;
 
-    /* For raw RGBA video, pack the frame data into a packet */
-    int total_size = av_image_get_buffer_size(AV_PIX_FMT_RGBA,
-                                              muxer->video_width,
-                                              muxer->video_height,
-                                              1);
-    if (total_size < 0) {
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to compute video buffer size");
-    }
+    /* Fast path for max-speed mode: write directly from renderer frame buffer */
+    if (!muxer->realtime && stride == expected_stride) {
+        AVPacket packet = {0};
+        packet.data = (uint8_t *)rgba_data;
+        packet.size = muxer->video_frame_size;
+        packet.stream_index = muxer->video_stream->index;
+        packet.pts = muxer->video_pts++;
+        packet.dts = packet.pts;
+        packet.duration = 1;
 
-    int ret = av_new_packet(muxer->packet, total_size);
-    if (ret < 0) {
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
-    }
+        AVRational fps_timebase = {1, muxer->video_fps};
+        av_packet_rescale_ts(&packet, fps_timebase, muxer->video_stream->time_base);
 
-    /* Copy RGBA frame data to packet */
-    const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
-    const int src_linesize[4] = {stride, 0, 0, 0};
-    ret = av_image_copy_to_buffer(muxer->packet->data, total_size,
-                                  src_data, src_linesize,
-                                  AV_PIX_FMT_RGBA,
-                                  muxer->video_width, muxer->video_height, 1);
-    if (ret < 0) {
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to pack video frame");
-    }
-
-    muxer->packet->stream_index = muxer->video_stream->index;
-    muxer->packet->pts = muxer->video_pts++;
-    muxer->packet->dts = muxer->packet->pts;
-    muxer->packet->duration = 1;
-
-    /* Rescale timestamps from {1, fps} to the stream's actual time_base */
-    AVRational fps_timebase = {1, muxer->video_fps};
-    av_packet_rescale_ts(muxer->packet, fps_timebase, muxer->video_stream->time_base);
-
-    /* Use interleaved writes for realtime (A/V sync), non-interleaved for max speed */
-    if (muxer->realtime) {
-        ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+        ret = av_write_frame(muxer->fmt_ctx, &packet);
     } else {
-        ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+        av_packet_unref(muxer->packet);
+
+        ret = av_new_packet(muxer->packet, muxer->video_frame_size);
+        if (ret < 0) {
+            return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
+        }
+
+        const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
+        const int src_linesize[4] = {stride, 0, 0, 0};
+        ret = av_image_copy_to_buffer(muxer->packet->data, muxer->video_frame_size,
+                                      src_data, src_linesize,
+                                      AV_PIX_FMT_RGBA,
+                                      muxer->video_width, muxer->video_height, 1);
+        if (ret < 0) {
+            return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to pack video frame");
+        }
+
+        muxer->packet->stream_index = muxer->video_stream->index;
+        muxer->packet->pts = muxer->video_pts++;
+        muxer->packet->dts = muxer->packet->pts;
+        muxer->packet->duration = 1;
+
+        AVRational fps_timebase = {1, muxer->video_fps};
+        av_packet_rescale_ts(muxer->packet, fps_timebase, muxer->video_stream->time_base);
+
+        if (muxer->realtime) {
+            ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+        } else {
+            ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+        }
     }
     if (ret < 0) {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
@@ -276,37 +293,46 @@ SRError sr_muxer_write_audio(SRMuxer *muxer, const float *samples, int num_frame
         muxer->header_written = true;
     }
 
-    /* Create packet */
-    av_packet_unref(muxer->packet);
-
     int data_size = av_samples_get_buffer_size(NULL, muxer->audio_channels,
                                                num_frames, AV_SAMPLE_FMT_FLT, 1);
     if (data_size < 0) {
         return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to compute audio buffer size");
     }
 
-    int ret = av_new_packet(muxer->packet, data_size);
-    if (ret < 0) {
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate audio packet");
+    int ret;
+    AVPacket packet = {0};
+    AVPacket *out_packet = &packet;
+
+    if (muxer->realtime) {
+        av_packet_unref(muxer->packet);
+
+        ret = av_new_packet(muxer->packet, data_size);
+        if (ret < 0) {
+            return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate audio packet");
+        }
+
+        memcpy(muxer->packet->data, samples, data_size);
+        out_packet = muxer->packet;
+    } else {
+        packet.data = (uint8_t *)samples;
+        packet.size = data_size;
     }
 
-    memcpy(muxer->packet->data, samples, data_size);
-
-    muxer->packet->stream_index = muxer->audio_stream->index;
-    muxer->packet->pts = muxer->audio_pts;
-    muxer->packet->dts = muxer->audio_pts;
-    muxer->packet->duration = num_frames;
+    out_packet->stream_index = muxer->audio_stream->index;
+    out_packet->pts = muxer->audio_pts;
+    out_packet->dts = muxer->audio_pts;
+    out_packet->duration = num_frames;
     muxer->audio_pts += num_frames;
 
     /* Rescale timestamps from {1, sample_rate} to the stream's actual time_base */
     AVRational sample_timebase = {1, muxer->audio_sample_rate};
-    av_packet_rescale_ts(muxer->packet, sample_timebase, muxer->audio_stream->time_base);
+    av_packet_rescale_ts(out_packet, sample_timebase, muxer->audio_stream->time_base);
 
     /* Use interleaved writes for realtime (A/V sync), non-interleaved for max speed */
     if (muxer->realtime) {
-        ret = av_interleaved_write_frame(muxer->fmt_ctx, muxer->packet);
+        ret = av_interleaved_write_frame(muxer->fmt_ctx, out_packet);
     } else {
-        ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+        ret = av_write_frame(muxer->fmt_ctx, out_packet);
     }
     if (ret < 0) {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
