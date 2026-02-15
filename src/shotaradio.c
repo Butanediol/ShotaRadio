@@ -318,8 +318,8 @@ static bool load_next_track(SRRadio *radio) {
         filepath = sr_playlist_next(radio->playlist);
     }
 
-    if (!filepath) {
-        /* Playlist exhausted - try rescanning the directory */
+    if (!filepath && radio->playlist->repeat) {
+        /* Playlist exhausted in repeat mode - rescan source directory for updates */
         int count = sr_playlist_rescan(radio->playlist);
         if (count > 0) {
             filepath = sr_playlist_current(radio->playlist);
