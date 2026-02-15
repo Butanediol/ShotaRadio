@@ -60,11 +60,11 @@ static void print_usage(const char *progname) {
         "  -s, --shuffle         Enable shuffle mode\n"
         "  -l, --loop            Enable repeat/loop mode\n"
         "  -b, --bars <n>        Number of spectrum bars (default: 64)\n"
+        "      --help            Print this help and exit\n"
         "  -v, --verbose         Enable verbose logging\n"
         "      --no-dynamic-colors  Disable dynamic color extraction from cover art\n"
         "      --no-realtime     Disable frame pacing (max speed for file output)\n"
         "      --version         Print version and exit\n"
-        "      --help            Print this help and exit\n"
         "\n"
         "Examples:\n"
         "  # Generate video file\n"
@@ -93,6 +93,8 @@ static void on_track_change(void *user_data, const SRTrackInfo *info) {
 }
 
 int main(int argc, char *argv[]) {
+    enum { OPT_HELP = 1000 };
+
     /* Parse options */
     int width = 1920;
     int height = 1080;
@@ -107,7 +109,7 @@ int main(int argc, char *argv[]) {
 
     static struct option long_options[] = {
         {"width",   required_argument, NULL, 'w'},
-        {"height",  required_argument, NULL, 'H'},
+        {"height",  required_argument, NULL, 'h'},
         {"fps",     required_argument, NULL, 'r'},
         {"font",    required_argument, NULL, 'f'},
         {"shuffle", no_argument,       NULL, 's'},
@@ -117,17 +119,17 @@ int main(int argc, char *argv[]) {
         {"no-dynamic-colors", no_argument, NULL, 'D'},
         {"no-realtime", no_argument,   NULL, 'R'},
         {"version", no_argument,       NULL, 'V'},
-        {"help",    no_argument,       NULL, '?'},
+        {"help",    no_argument,       NULL, OPT_HELP},
         {NULL,      0,                 NULL, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "w:H:r:f:slb:vDR", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "w:h:r:f:slb:vDR", long_options, NULL)) != -1) {
         switch (opt) {
             case 'w':
                 width = atoi(optarg);
                 break;
-            case 'H':
+            case 'h':
                 height = atoi(optarg);
                 break;
             case 'r':
@@ -157,10 +159,13 @@ int main(int argc, char *argv[]) {
             case 'V':
                 print_version();
                 return 0;
+            case OPT_HELP:
+                print_usage(argv[0]);
+                return 0;
             case '?':
             default:
                 print_usage(argv[0]);
-                return (opt == '?') ? 0 : 1;
+                return 1;
         }
     }
 

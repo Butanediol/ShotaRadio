@@ -59,6 +59,7 @@ CLI options:
 - `-f, --font <path>` - Path to TTF font file (required)
 - `-w, --width <n>` - Video width (default: 1920)
 - `-h, --height <n>` - Video height (default: 1080)
+- `--help` - Show help
 - `--fps <n>` - Frames per second (default: 30)
 - `-s, --shuffle` - Enable shuffle mode
 - `-l, --loop` - Enable repeat/loop mode
