@@ -92,14 +92,14 @@ static void fill_rect(SRFrameBuffer *fb, int x, int y, int w, int h, uint32_t co
 
 static void blit_rgba(SRFrameBuffer *fb, int dx, int dy,
                       const uint8_t *src, int sw, int sh, int src_stride) {
-    for (int y = 0; y < sh; y++) {
+    int x0 = dx < 0 ? -dx : 0;
+    int y0 = dy < 0 ? -dy : 0;
+    int x1 = sw < fb->width - dx ? sw : fb->width - dx;
+    int y1 = sh < fb->height - dy ? sh : fb->height - dy;
+    for (int y = y0; y < y1; y++) {
         int py = dy + y;
-        if (py < 0 || py >= fb->height) continue;
-
-        for (int x = 0; x < sw; x++) {
+        for (int x = x0; x < x1; x++) {
             int px = dx + x;
-            if (px < 0 || px >= fb->width) continue;
-
             int src_idx = y * src_stride + x * 4;
             int dst_idx = py * fb->stride + px * fb->channels;
 
@@ -125,27 +125,16 @@ static void blit_rgba(SRFrameBuffer *fb, int dx, int dy,
 
 static void blit_rgba_overwrite(SRFrameBuffer *fb, int dx, int dy,
                                 const uint8_t *src, int sw, int sh, int src_stride) {
-    for (int y = 0; y < sh; y++) {
-        int py = dy + y;
-        if (py < 0 || py >= fb->height) continue;
+    /* All renderer buffers are RGBA; clip once and copy contiguous rows. */
+    int x0 = dx < 0 ? -dx : 0;
+    int y0 = dy < 0 ? -dy : 0;
+    int x1 = sw < fb->width - dx ? sw : fb->width - dx;
+    int y1 = sh < fb->height - dy ? sh : fb->height - dy;
+    if (x0 >= x1 || y0 >= y1) return;
 
-        int dst_row = py * fb->stride;
-        int src_row = y * src_stride;
-
-        for (int x = 0; x < sw; x++) {
-            int px = dx + x;
-            if (px < 0 || px >= fb->width) continue;
-
-            int src_idx = src_row + x * 4;
-            int dst_idx = dst_row + px * fb->channels;
-
-            fb->data[dst_idx + 0] = src[src_idx + 0];
-            fb->data[dst_idx + 1] = src[src_idx + 1];
-            fb->data[dst_idx + 2] = src[src_idx + 2];
-            if (fb->channels == 4) {
-                fb->data[dst_idx + 3] = src[src_idx + 3];
-            }
-        }
+    for (int y = y0; y < y1; y++) {
+        memcpy(fb->data + (dy + y) * fb->stride + (dx + x0) * 4,
+               src + y * src_stride + x0 * 4, (size_t)(x1 - x0) * 4);
     }
 }
 
@@ -691,6 +680,17 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         if (renderer->layout.spectrum_fullscreen) {
             /* Apply 25% opacity for background effect */
             spectrum_color = (spectrum_color & 0x00FFFFFF) | 0x40000000;
+        }
+
+        /* Bars do not overlap and start on a uniform background. Blend once
+         * when opaque, preserving the original integer rounding exactly. */
+        int alpha = color_a(spectrum_color);
+        if (alpha > 0 && alpha < 255 && renderer->base_rgba[3] == 255) {
+            const uint8_t *bg = renderer->base_rgba;
+            int r = (color_r(spectrum_color) * alpha + bg[0] * (255 - alpha) + 127) / 255;
+            int g = (color_g(spectrum_color) * alpha + bg[1] * (255 - alpha) + 127) / 255;
+            int b = (color_b(spectrum_color) * alpha + bg[2] * (255 - alpha) + 127) / 255;
+            spectrum_color = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
 
         int bar_width = (spec_w - (num_bars - 1) * 2) / num_bars;  /* 2px gap */

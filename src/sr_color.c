@@ -1,6 +1,5 @@
 #include "sr_color.h"
 #include <stdlib.h>
-#include <string.h>
 #include <math.h>
 #include <float.h>
 
@@ -184,16 +183,12 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
         return palette;
     }
 
-    /* Initialize centroids using k-means++ */
-    ColorRGB *centroids = malloc(num_colors * sizeof(ColorRGB));
-    int *assignments = malloc(num_samples * sizeof(int));
-    int *cluster_counts = malloc(num_colors * sizeof(int));
-
-    if (!centroids || !assignments || !cluster_counts) {
+    /* At most five clusters; reuse one scratch buffer for initialization. */
+    ColorRGB centroids[5];
+    int cluster_counts[5];
+    float *distances = malloc(num_samples * sizeof(float));
+    if (!distances) {
         free(samples);
-        free(centroids);
-        free(assignments);
-        free(cluster_counts);
         return palette;
     }
 
@@ -202,9 +197,6 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
 
     /* Remaining centroids: k-means++ initialization */
     for (int k = 1; k < num_colors; k++) {
-        float *distances = malloc(num_samples * sizeof(float));
-        if (!distances) break;
-
         float total_distance = 0.0f;
         for (int i = 0; i < num_samples; i++) {
             float min_dist = FLT_MAX;
@@ -217,7 +209,7 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
         }
 
         /* Select next centroid with probability proportional to distance */
-        float r = ((float)rand() / RAND_MAX) * total_distance;
+        float r = ((float)rand() / (float)RAND_MAX) * total_distance;
         float cumsum = 0.0f;
         int selected = 0;
         for (int i = 0; i < num_samples; i++) {
@@ -229,14 +221,15 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
         }
 
         centroids[k] = samples[selected];
-        free(distances);
     }
+    free(distances);
 
     /* K-means iterations */
     const int max_iterations = 15;
     for (int iter = 0; iter < max_iterations; iter++) {
-        /* Assignment step */
-        memset(cluster_counts, 0, num_colors * sizeof(int));
+        /* Accumulate sums during assignment instead of scanning samples twice. */
+        ColorRGB new_centroids[5] = {0};
+        for (int k = 0; k < num_colors; k++) cluster_counts[k] = 0;
         for (int i = 0; i < num_samples; i++) {
             float min_dist = FLT_MAX;
             int best_cluster = 0;
@@ -247,19 +240,10 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
                     best_cluster = k;
                 }
             }
-            assignments[i] = best_cluster;
             cluster_counts[best_cluster]++;
-        }
-
-        /* Update step */
-        ColorRGB *new_centroids = calloc(num_colors, sizeof(ColorRGB));
-        if (!new_centroids) break;
-
-        for (int i = 0; i < num_samples; i++) {
-            int k = assignments[i];
-            new_centroids[k].r += samples[i].r;
-            new_centroids[k].g += samples[i].g;
-            new_centroids[k].b += samples[i].b;
+            new_centroids[best_cluster].r += samples[i].r;
+            new_centroids[best_cluster].g += samples[i].g;
+            new_centroids[best_cluster].b += samples[i].b;
         }
 
         for (int k = 0; k < num_colors; k++) {
@@ -268,10 +252,8 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
                 new_centroids[k].g /= cluster_counts[k];
                 new_centroids[k].b /= cluster_counts[k];
             }
+            centroids[k] = new_centroids[k];
         }
-
-        memcpy(centroids, new_centroids, num_colors * sizeof(ColorRGB));
-        free(new_centroids);
     }
 
     /* Build palette */
@@ -282,9 +264,6 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
     }
 
     free(samples);
-    free(centroids);
-    free(assignments);
-    free(cluster_counts);
 
     return palette;
 }
@@ -341,10 +320,6 @@ void sr_color_select_theme(const SRColorPalette *palette, uint32_t *out_backgrou
 
     /* Text: white with good contrast */
     *out_text = 0xFFFFFFFF;
-    contrast = sr_color_contrast_ratio(*out_text, *out_background);
-    if (contrast < 4.5f) {
-        *out_text = 0xFFFFFFFF;  /* Force pure white */
-    }
 }
 
 /* Adjust color brightness */

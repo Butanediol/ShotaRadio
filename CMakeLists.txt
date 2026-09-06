@@ -32,25 +32,21 @@ set(SHOTARADIO_SOURCES
     src/sr_color.c
 )
 
-set(SHOTARADIO_INCLUDES
-    PUBLIC ${CMAKE_SOURCE_DIR}/include
-    PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/deps
-)
+# Compile once for both libraries, including the bundled stb implementations.
+add_library(shotaradio_objects OBJECT ${SHOTARADIO_SOURCES})
+set_target_properties(shotaradio_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(shotaradio_objects
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/deps)
+target_link_libraries(shotaradio_objects PUBLIC
+    PkgConfig::FFMPEG PkgConfig::FFTW3 Threads::Threads m)
 
-set(SHOTARADIO_LIBS
-    PkgConfig::FFMPEG PkgConfig::FFTW3 Threads::Threads m
-)
-
-# Shared library for external use
-add_library(shotaradio SHARED ${SHOTARADIO_SOURCES})
-target_include_directories(shotaradio ${SHOTARADIO_INCLUDES})
-target_link_libraries(shotaradio PUBLIC ${SHOTARADIO_LIBS})
+add_library(shotaradio SHARED)
+add_library(shotaradio_static STATIC)
+foreach(target shotaradio shotaradio_static)
+    target_link_libraries(${target} PUBLIC shotaradio_objects)
+endforeach()
 set_target_properties(shotaradio PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 1)
-
-# Static library for CLI
-add_library(shotaradio_static STATIC ${SHOTARADIO_SOURCES})
-target_include_directories(shotaradio_static ${SHOTARADIO_INCLUDES})
-target_link_libraries(shotaradio_static PUBLIC ${SHOTARADIO_LIBS})
 
 if(SHOTARADIO_BUILD_CLI)
     add_executable(shotaradio-cli tools/shotaradio-cli.c)
