@@ -1,0 +1,99 @@
+name: Static binaries
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify Linux binary with musl
+        if: matrix.platform == 'linux'
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.22 sh -ec '
+            apk add --no-cache build-base bash cmake pkgconf curl nasm linux-headers binutils xz
+            bash scripts/build-static.sh
+          '
+          sudo chown -R "$(id -u):$(id -g)" build-static
+      - name: Install macOS build tools
+        if: matrix.platform == 'macos'
+        run: brew install cmake pkgconf nasm
+      - name: Build and verify macOS binary
+        if: matrix.platform == 'macos'
+        run: bash scripts/build-static.sh
+      - name: Install smoke test tools
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg fonts-dejavu-core
+          else
+            brew install ffmpeg
+          fi
+      - name: Test audio decoding and NUT output
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          else
+            font=/System/Library/Fonts/Supplemental/Arial.ttf
+          fi
+          bash scripts/smoke-test.sh build-static/app/shotaradio-cli "$font"
+      - name: Package binaries and corresponding sources
+        env:
+          INCLUDE_SOURCES: ${{ matrix.platform == 'linux' && matrix.arch == 'x86_64' && '1' || '0' }}
+        run: bash scripts/package-release.sh '${{ matrix.platform }}-${{ matrix.arch }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shotaradio-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shotaradio-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          # Stage all assets in a draft before making a new release visible.
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "$RELEASE_TAG"
+          fi
+          gh release upload "$RELEASE_TAG" *.tar.gz SHA256SUMS --clobber
+          gh release edit "$RELEASE_TAG" --draft=false

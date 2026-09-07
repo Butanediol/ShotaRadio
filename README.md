@@ -37,6 +37,57 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
+### Static release binaries (macOS and Linux)
+
+Download an archive for your OS and CPU from [Releases](https://github.com/Butanediol/ShotaRadio/releases).
+Each archive contains `shotaradio-cli`, this README, and license files. Linux binaries
+are fully static (musl); macOS binaries statically link FFmpeg and FFTW and depend
+only on Apple system libraries. macOS 13 or newer is required. Both x86_64 and ARM64
+are built. A font is still required, and encoding/preview commands below still need
+an external FFmpeg or mpv installation.
+
+To build natively on macOS:
+
+```bash
+brew install cmake pkgconf nasm
+bash scripts/build-static.sh
+```
+
+To build a portable Linux binary with Docker (also usable from macOS with a local
+Linux Docker engine):
+
+```bash
+docker run --rm -v "$PWD:/src" -w /src alpine:3.22 sh -ec '
+  apk add --no-cache build-base bash cmake pkgconf curl nasm linux-headers binutils xz
+  bash scripts/build-static.sh
+'
+```
+
+The output is `build-static/app/shotaradio-cli`. Use a separate checkout for each
+OS/architecture. On a native Linux host, the same script needs a C toolchain,
+CMake 3.22+, make, pkg-config, curl, NASM, tar, xz, and binutils. Use musl for
+portable releases. Set `JOBS` to limit build parallelism.
+
+The script builds checksum-pinned FFmpeg 7.1.4 and FFTW 3.3.11 sources. FFmpeg is
+configured for local audio input (AAC, AC3, AIFF, APE, ASF/WMA, FLAC, M4A/ALAC,
+MP3, Ogg/Vorbis/Opus, WAV, and WavPack) and NUT output, without network protocols
+or external codec libraries. It verifies linkage and runs the CLI before succeeding.
+The normal CMake build above continues to use your system dependencies.
+
+### Publishing releases
+
+Push a version tag, for example `git tag v1.0.1 && git push origin v1.0.1`.
+The `Static binaries` GitHub Actions workflow builds and smoke-tests all four
+platform/architecture combinations, then publishes a GitHub Release containing
+the binary archives, `SHA256SUMS`, and corresponding sources. Pull requests and
+manual workflow runs build downloadable artifacts without publishing a release.
+The workflow uses the repository's built-in `GITHUB_TOKEN`; no release secret is needed.
+
+The source archive includes the project/build scripts and both upstream dependency
+tarballs. To rebuild offline, extract `shotaradio.tar.gz` into a directory, copy the
+dependency tarballs into its `build-static/downloads/`, then run the build script
+with the build tools installed.
+
 ## Usage
 
 ### Command Line
