@@ -3,7 +3,7 @@
  * @brief ShotaRadio - Audio-to-video stream generator library
  *
  * A pure C library that generates video streams from audio files with
- * visualizations. Outputs raw RGBA video + PCM audio in NUT container
+ * visualizations. Outputs raw YUV420p video + PCM audio in NUT container
  * to stdout for piping to FFmpeg, OBS, or other tools.
  *
  * @example

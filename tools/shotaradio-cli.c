@@ -19,7 +19,7 @@
  *       --version         Print version and exit
  *       --help            Print this help and exit
  *
- * Output is raw RGBA + PCM audio in NUT container to stdout.
+ * Output is raw YUV420p + PCM audio in NUT container to stdout.
  * Pipe to ffmpeg for encoding:
  *
  *   shotaradio-cli -f font.ttf ./music | ffmpeg -f nut -i - -c:v libx264 -c:a aac out.mp4
@@ -50,7 +50,7 @@ static void print_usage(const char *progname) {
         "Usage: %s [options] <music-dir>\n"
         "\n"
         "Generate video stream from audio files with visualizations.\n"
-        "Output: NUT container (raw RGBA + PCM float) to stdout.\n"
+        "Output: NUT container (raw YUV420p + PCM float) to stdout.\n"
         "\n"
         "Options:\n"
         "  -w, --width <n>       Video width (default: 1920)\n"

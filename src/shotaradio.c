@@ -172,6 +172,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
         return NULL;
     }
     sr_spectrum_set_smoothing(radio->spectrum, config->spectrum_smoothing);
+    sr_spectrum_set_channels(radio->spectrum, config->audio_channels);
 
     /* Create renderer */
     radio->renderer = sr_renderer_create(
@@ -412,13 +413,6 @@ SRError sr_radio_run(SRRadio *radio) {
     /* Main loop */
     while (radio->running) {
         bool skip_video = false;
-        if (radio->config.realtime) {
-            int64_t now_ns = sr_now_ns();
-            int64_t target_ns = start_ns + frame_index * frame_duration_ns;
-            if (now_ns - target_ns > frame_duration_ns) {
-                skip_video = true;
-            }
-        }
 
         /* Check for skip request */
         if (radio->skip_track) {

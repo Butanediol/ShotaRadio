@@ -9,6 +9,7 @@
 #include <shotaradio/shotaradio.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -19,11 +20,12 @@ typedef struct SRMuxer {
     AVStream *video_stream;
     AVStream *audio_stream;
 
-    /* Video (RGBA) */
+    /* Video (RGBA input, YUV420P output) */
     int video_width;
     int video_height;
     int video_fps;
     int video_frame_size;
+    struct SwsContext *sws_ctx;
     int64_t video_pts;
 
     /* Audio (float interleaved) */

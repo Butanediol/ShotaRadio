@@ -13,13 +13,15 @@
 
 typedef struct SRSpectrum {
     /* FFTW resources */
-    double *fft_input;
-    fftw_complex *fft_output;
-    fftw_plan fft_plan;
+    float *fft_input;
+    fftwf_complex *fft_output;
+    fftwf_plan fft_plan;
     int fft_size;
 
     /* Window function */
-    double *window;
+    float *window;
+    float *history;
+    int history_filled;
 
     /* Spectrum data */
     float *magnitude;          /* Raw magnitude per bin */
@@ -36,6 +38,7 @@ typedef struct SRSpectrum {
     float min_db;              /* Minimum dB for scaling (e.g., -60) */
     float max_db;              /* Maximum dB for scaling (e.g., 0) */
     int sample_rate;           /* For frequency calculations */
+    int channels;              /* Input channel count */
 } SRSpectrum;
 
 /**
@@ -62,6 +65,7 @@ void sr_spectrum_destroy(SRSpectrum *spectrum);
  * @param smoothing Smoothing factor 0.0 (no smoothing) to 1.0 (max smoothing)
  */
 void sr_spectrum_set_smoothing(SRSpectrum *spectrum, float smoothing);
+void sr_spectrum_set_channels(SRSpectrum *spectrum, int channels);
 
 /**
  * Set dB range for scaling.

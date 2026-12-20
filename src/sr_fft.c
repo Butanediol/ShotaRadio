@@ -16,9 +16,9 @@
 
 /* ===== Helper Functions ===== */
 
-static void compute_hann_window(double *window, int size) {
+static void compute_hann_window(float *window, int size) {
     for (int i = 0; i < size; i++) {
-        window[i] = 0.5 * (1.0 - cos(2.0 * M_PI * i / (size - 1)));
+        window[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * i / (size - 1)));
     }
 }
 
@@ -98,23 +98,25 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     spectrum->fft_size = fft_size;
     spectrum->num_bars = num_bars;
     spectrum->sample_rate = sample_rate;
+    spectrum->channels = 2;
     spectrum->smoothing = 0.7f;
     spectrum->min_db = -60.0f;
     spectrum->max_db = 0.0f;
 
     /* Allocate FFTW buffers (16-byte aligned for SIMD) */
-    spectrum->fft_input = fftw_alloc_real(fft_size);
-    spectrum->fft_output = fftw_alloc_complex(fft_size / 2 + 1);
-    spectrum->window = fftw_alloc_real(fft_size);
+    spectrum->fft_input = fftwf_alloc_real(fft_size);
+    spectrum->fft_output = fftwf_alloc_complex(fft_size / 2 + 1);
+    spectrum->window = fftwf_alloc_real(fft_size);
+    spectrum->history = calloc(fft_size, sizeof(float));
 
-    if (!spectrum->fft_input || !spectrum->fft_output || !spectrum->window) {
+    if (!spectrum->fft_input || !spectrum->fft_output || !spectrum->window || !spectrum->history) {
         sr_set_error("Failed to allocate FFT buffers");
         sr_spectrum_destroy(spectrum);
         return NULL;
     }
 
     /* Create FFTW plan */
-    spectrum->fft_plan = fftw_plan_dft_r2c_1d(
+    spectrum->fft_plan = fftwf_plan_dft_r2c_1d(
         fft_size, spectrum->fft_input, spectrum->fft_output, FFTW_MEASURE
     );
     if (!spectrum->fft_plan) {
@@ -152,12 +154,13 @@ void sr_spectrum_destroy(SRSpectrum *spectrum) {
     if (!spectrum) return;
 
     if (spectrum->fft_plan) {
-        fftw_destroy_plan(spectrum->fft_plan);
+        fftwf_destroy_plan(spectrum->fft_plan);
     }
 
-    fftw_free(spectrum->fft_input);
-    fftw_free(spectrum->fft_output);
-    fftw_free(spectrum->window);
+    fftwf_free(spectrum->fft_input);
+    fftwf_free(spectrum->fft_output);
+    fftwf_free(spectrum->window);
+    free(spectrum->history);
 
     free(spectrum->magnitude);
     free(spectrum->smoothed);
@@ -166,6 +169,11 @@ void sr_spectrum_destroy(SRSpectrum *spectrum) {
     free(spectrum->bar_bin_end);
 
     free(spectrum);
+}
+
+void sr_spectrum_set_channels(SRSpectrum *spectrum, int channels) {
+    if (!spectrum || channels <= 0) return;
+    spectrum->channels = channels;
 }
 
 void sr_spectrum_set_smoothing(SRSpectrum *spectrum, float smoothing) {
@@ -184,36 +192,51 @@ void sr_spectrum_set_db_range(SRSpectrum *spectrum, float min_db, float max_db) 
 void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_samples) {
     if (!spectrum || !samples || num_samples <= 0) return;
 
-    int channels = 2;  /* Assume stereo */
+    int channels = spectrum->channels;
     int num_frames = num_samples / channels;
 
     /* Fill FFT input with windowed mono samples */
     int copy_frames = (num_frames < spectrum->fft_size) ? num_frames : spectrum->fft_size;
 
-    /* Zero-pad if we have fewer samples than FFT size */
-    memset(spectrum->fft_input, 0, spectrum->fft_size * sizeof(double));
-
+    /* Keep a rolling analysis window so visual motion stays stable at high FPS. */
+    if (copy_frames < spectrum->fft_size) {
+        memmove(spectrum->history,
+                spectrum->history + copy_frames,
+                (spectrum->fft_size - copy_frames) * sizeof(float));
+    }
     for (int i = 0; i < copy_frames; i++) {
-        /* Average stereo to mono */
-        float mono = (samples[i * channels] + samples[i * channels + 1]) * 0.5f;
-        /* Apply window */
-        spectrum->fft_input[i] = mono * spectrum->window[i];
+        const float *frame = samples + i * channels;
+        float mono = 0.0f;
+        for (int channel = 0; channel < channels; channel++) {
+            mono += frame[channel];
+        }
+        mono /= (float)channels;
+        spectrum->history[spectrum->fft_size - copy_frames + i] = mono;
+    }
+    spectrum->history_filled += copy_frames;
+    if (spectrum->history_filled > spectrum->fft_size) {
+        spectrum->history_filled = spectrum->fft_size;
+    }
+    memcpy(spectrum->fft_input, spectrum->history,
+           spectrum->fft_size * sizeof(float));
+    for (int i = 0; i < spectrum->fft_size; i++) {
+        spectrum->fft_input[i] *= spectrum->window[i];
     }
 
     /* Execute FFT */
-    fftw_execute(spectrum->fft_plan);
+    fftwf_execute(spectrum->fft_plan);
 
     /* Compute magnitude spectrum in dB */
     int num_bins = spectrum->fft_size / 2 + 1;
     float db_range = spectrum->max_db - spectrum->min_db;
 
     for (int i = 0; i < num_bins; i++) {
-        double re = spectrum->fft_output[i][0];
-        double im = spectrum->fft_output[i][1];
-        double mag = sqrt(re * re + im * im) / spectrum->fft_size;
+        float re = spectrum->fft_output[i][0];
+        float im = spectrum->fft_output[i][1];
+        float mag = sqrtf(re * re + im * im) / spectrum->fft_size;
 
         /* Convert to dB */
-        float db = (mag > 1e-10) ? 20.0f * log10f((float)mag) : -120.0f;
+        float db = (mag > 1e-10f) ? 20.0f * log10f(mag) : -120.0f;
 
         /* Normalize to 0.0 - 1.0 */
         float normalized = (db - spectrum->min_db) / db_range;
@@ -261,6 +284,8 @@ void sr_spectrum_reset(SRSpectrum *spectrum) {
     if (!spectrum) return;
 
     memset(spectrum->magnitude, 0, (spectrum->fft_size / 2 + 1) * sizeof(float));
+    memset(spectrum->history, 0, spectrum->fft_size * sizeof(float));
+    spectrum->history_filled = 0;
     memset(spectrum->smoothed, 0, (spectrum->fft_size / 2 + 1) * sizeof(float));
     memset(spectrum->bars, 0, spectrum->num_bars * sizeof(float));
 }

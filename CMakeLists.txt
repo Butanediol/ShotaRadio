@@ -19,6 +19,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavcodec libavformat libavutil libswresample libswscale)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
+pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
 find_package(Threads REQUIRED)
 
 set(SHOTARADIO_SOURCES
@@ -39,7 +40,7 @@ target_include_directories(shotaradio_objects
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/deps)
 target_link_libraries(shotaradio_objects PUBLIC
-    PkgConfig::FFMPEG PkgConfig::FFTW3 Threads::Threads m)
+    PkgConfig::FFMPEG PkgConfig::FFTW3 PkgConfig::FFTW3F Threads::Threads m)
 
 add_library(shotaradio SHARED)
 add_library(shotaradio_static STATIC)
