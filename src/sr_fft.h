@@ -1,6 +1,6 @@
 /**
  * @file sr_fft.h
- * @brief FFT-based spectrum analysis
+ * @brief FFT-based perceptual spectrum analysis and component extraction
  */
 
 #ifndef SR_FFT_H
@@ -8,6 +8,40 @@
 
 #include <fftw3.h>
 #include <stdbool.h>
+
+/* ===== Perceptual Musical Elements ===== */
+
+typedef struct SRSpectrumElements {
+    float kick;             /* 35-145 Hz percussive impact (0.0 - 1.0) */
+    float bass;             /* 35-180 Hz sustained tonal bass (0.0 - 1.0) */
+    float chords;           /* 180-3800 Hz polyphonic tonal harmonic body (0.0 - 1.0) */
+    float snare;            /* 200-5500 Hz broadband percussive snap (0.0 - 1.0) */
+    float hats;             /* 6000-15000 Hz high percussive shimmer (0.0 - 1.0) */
+    float harmonic_ratio;   /* Overall harmonic share (0.0 - 1.0) */
+    float percussive_ratio; /* Overall percussive share (0.0 - 1.0) */
+    float kick_boost_db;    /* Active dB boost applied to kick */
+    float bass_boost_db;    /* Active dB boost applied to bass */
+    float chords_boost_db;  /* Active dB boost applied to chords */
+    float snare_boost_db;   /* Active dB boost applied to snare */
+    float hats_boost_db;    /* Active dB boost applied to hats */
+
+    /* Live spectral anchors for on-spectrogram annotations (kick, bass, chords, snare, hats) */
+    float elem_bar[5];      /* Smoothed bar index (0 .. num_bars-1) of peak activity */
+    float elem_freq_hz[5];  /* Frequency in Hz at each element's peak anchor */
+
+    /* Pitch, chord, musical key & frequency-distribution metadata */
+    float chroma[12];       /* Live normalized 12-semitone pitch-class energy (C..B) */
+    int key_root;           /* Detected musical key root 0..11 (C..B), -1 if unknown */
+    bool key_is_minor;      /* false = Major, true = Minor */
+    float key_confidence;   /* 0.0 - 1.0 */
+    int chord_root;         /* Live short-term chord root 0..11, -1 if unknown */
+    bool chord_is_minor;    /* false = Major triad, true = Minor triad */
+    float chord_confidence; /* 0.0 - 1.0 */
+    float dominant_freq_hz; /* Parabolic-interpolated dominant harmonic peak Hz */
+    int dominant_midi;      /* Nearest MIDI note of dominant peak (0 if silent) */
+    float centroid_hz;      /* Perceptual spectral centroid in Hz */
+    float centroid_bar;     /* Smoothed spectral centroid position in bar units */
+} SRSpectrumElements;
 
 /* ===== Spectrum Analyzer ===== */
 
@@ -30,15 +64,46 @@ typedef struct SRSpectrum {
     float *bars;               /* Final bar heights (0.0 - 1.0) */
     int num_bars;
 
-    /* Frequency mapping */
+    /* Frequency mapping & perceptual EQ */
     float *bar_bin_lo;         /* Fractional start bin for each bar */
     float *bar_bin_hi;         /* Fractional end bin for each bar */
-    float *bar_tilt_db;        /* Perceptual pink-noise tilt compensation (dB) */
+    float *bar_freq;           /* Log-center frequency in Hz for each bar */
+    float *bar_eq_db;          /* ISO-226-inspired perceptual EQ curve (dB) */
+
+    /* Causal HPSS & component extraction */
+    float *hpss_ring;          /* Rolling time-slice spectrogram (HPSS_TIME_SLICES * num_bars) */
+    int hpss_head;
+    int hpss_count;
+    float hpss_slice_accum;
+    float *bar_prev_slice;     /* Previous time-slice perceptual levels for onset flux */
+    float *bar_percussive;     /* Per-bar smoothed percussive share (0.0 - 1.0) */
+
+    /* Reusable scratch buffers for analysis (avoids VLAs and per-frame malloc) */
+    float *bar_raw_db;
+    float *bar_norm_x;
+    float *bar_h_med;
+    float *bar_p_med;
+    float *bar_onset;
+    float *bar_tonal;
+    float *bar_sustain;
+    float *bar_broadband;
+    float *bar_perc_score;
+    float *bar_harm_score;
+
+    /* Detected & enhanced musical elements */
+    SRSpectrumElements elements;
+
+    /* Pitch-class chromagram & key/chord tracking */
+    float chroma_short[12];
+    float chroma_key[12];
+    float track_elapsed_sec;
+    float key_corr_current;
+    float chord_score_current;
 
     /* Parameters */
     float smoothing;           /* Temporal smoothing factor (0.0 - 1.0) */
-    float min_db;              /* Minimum dB for scaling (e.g., -60) */
-    float max_db;              /* Maximum dB for scaling (e.g., 0) */
+    float min_db;              /* Minimum dB for scaling (e.g., -55) */
+    float max_db;              /* Maximum dB for scaling (e.g., -5) */
     int sample_rate;           /* For frequency calculations */
     int channels;              /* Input channel count */
 } SRSpectrum;
@@ -73,8 +138,8 @@ void sr_spectrum_set_channels(SRSpectrum *spectrum, int channels);
  * Set dB range for scaling.
  *
  * @param spectrum Analyzer instance
- * @param min_db Minimum dB (e.g., -60)
- * @param max_db Maximum dB (e.g., 0)
+ * @param min_db Minimum dB (e.g., -55)
+ * @param max_db Maximum dB (e.g., -5)
  */
 void sr_spectrum_set_db_range(SRSpectrum *spectrum, float min_db, float max_db);
 
@@ -83,8 +148,8 @@ void sr_spectrum_set_db_range(SRSpectrum *spectrum, float min_db, float max_db);
  * Call this once per frame with the audio samples for that frame.
  *
  * @param spectrum Analyzer instance
- * @param samples Interleaved stereo float samples (will be averaged to mono)
- * @param num_samples Total number of samples (including both channels)
+ * @param samples Interleaved float samples (will be averaged to mono)
+ * @param num_samples Total number of samples (including all channels)
  */
 void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_samples);
 
@@ -95,6 +160,22 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
  * @return Array of bar heights (0.0 - 1.0), valid until next analyze call
  */
 const float *sr_spectrum_get_bars(SRSpectrum *spectrum);
+
+/**
+ * Get the currently detected/enhanced musical element telemetry.
+ *
+ * @param spectrum Analyzer instance
+ * @return Pointer to element state, valid until next analyze call
+ */
+const SRSpectrumElements *sr_spectrum_get_elements(const SRSpectrum *spectrum);
+
+/**
+ * Get the per-bar smoothed percussive share (0.0 - 1.0).
+ *
+ * @param spectrum Analyzer instance
+ * @return Array of percussive ratios, valid until next analyze call
+ */
+const float *sr_spectrum_get_bar_percussive(const SRSpectrum *spectrum);
 
 /**
  * Reset spectrum to zero (use when changing tracks).

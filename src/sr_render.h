@@ -7,6 +7,7 @@
 #define SR_RENDER_H
 
 #include <shotaradio/shotaradio.h>
+#include "sr_fft.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -48,6 +49,7 @@ typedef struct SRRenderer {
     float font_scale_artist;
     float font_scale_album;
     float font_scale_time;
+    float font_scale_hud;
 
     /* Pre-rendered tabular time glyph atlas ('0'-'9', ':') */
     uint8_t *time_glyphs[11];
@@ -58,6 +60,18 @@ typedef struct SRRenderer {
     int time_digit_advance;
     int time_colon_advance;
     int time_ascent;
+
+#define SR_HUD_GLYPH_COUNT 95
+
+    /* Pre-rendered printable ASCII HUD glyph atlas (32..126) */
+    uint8_t *hud_glyphs[SR_HUD_GLYPH_COUNT];
+    int hud_glyph_w[SR_HUD_GLYPH_COUNT];
+    int hud_glyph_h[SR_HUD_GLYPH_COUNT];
+    int hud_glyph_xoff[SR_HUD_GLYPH_COUNT];
+    int hud_glyph_yoff[SR_HUD_GLYPH_COUNT];
+    int hud_glyph_adv[SR_HUD_GLYPH_COUNT];
+    int hud_digit_adv;
+    int hud_ascent;
 
     /* Current track raw metadata (for width-aware wrapping in cache build) */
     char track_title[256];
@@ -94,6 +108,41 @@ typedef struct SRRenderer {
     int spec_bar_w;
     int spec_bar_gap;
     uint32_t *bar_grad_lut;
+
+    /* Cached hard-edged unified element telemetry strip geometry */
+    bool hud_visible;
+    bool hud_show_freq;
+    int hud_y;
+    int hud_tick_x[4];
+    int hud_freq_x[4];
+    int hud_meter_x[4];
+    int hud_meter_y;
+    int hud_meter_w;
+    int hud_meter_h;
+    int hud_db_x[4];
+    int hud_hp_bar_x;
+    int hud_hp_bar_w;
+    int hud_hp_text_x;
+
+    /* Cached spectrogram header & 12-semitone chromagram geometry */
+    bool spec_hdr_visible;
+    int spec_hdr_y;
+    int spec_hdr_col_x[4];
+    int spec_hdr_val_x[4];
+    int spec_hdr_peak_hz_x;
+    int spec_hdr_cols_visible;
+    int chroma_x;
+    int chroma_y;
+    int chroma_bar_w;
+    int chroma_bar_gap;
+    int chroma_bar_h;
+
+    /* Live perceptual element telemetry */
+    SRSpectrumElements elements;
+    bool has_elements;
+    float *bar_percussive_copy;
+    int bar_perc_cap;
+    int bar_perc_count;
 
     /* Progress bar state */
     int64_t current_position_ms;
@@ -150,6 +199,19 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info);
  * @param duration_ms Total duration in milliseconds
  */
 void sr_renderer_set_position(SRRenderer *renderer, int64_t position_ms, int64_t duration_ms);
+
+/**
+ * Update detected/enhanced musical element telemetry for debug display.
+ *
+ * @param renderer Renderer instance
+ * @param elements Detected element levels and dB boosts (may be NULL)
+ * @param bar_percussive Per-bar percussive share array (may be NULL)
+ * @param num_bars Number of bars in bar_percussive
+ */
+void sr_renderer_set_elements(SRRenderer *renderer,
+                              const SRSpectrumElements *elements,
+                              const float *bar_percussive,
+                              int num_bars);
 
 /**
  * Render a frame with the given spectrum.

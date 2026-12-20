@@ -61,7 +61,7 @@ SRLayout sr_layout_default(int width, int height) {
     layout.cover_max_width = (int)(height * 0.42f);
     layout.cover_max_height = cover_h;
     layout.cover_x = margin_x + cover_h / 2;
-    layout.cover_y = (int)(height * 0.32f);
+    layout.cover_y = (int)(height * 0.30f);
     layout.cover_size = cover_h;
 
     /* Title/Artist: positioned beside cover (or centered when no cover) */
@@ -73,11 +73,11 @@ SRLayout sr_layout_default(int width, int height) {
     layout.artist_y = (int)(height * 0.34f);
     layout.artist_font_size = height * 0.032f;
 
-    /* Spectrum: framed horizontal stage with crisp baseline */
+    /* Spectrum: framed horizontal stage with header & frequency/telemetry space */
     layout.spectrum_x = margin_x;
-    layout.spectrum_y = (int)(height * 0.545f);
+    layout.spectrum_y = (int)(height * 0.560f);
     layout.spectrum_width = width - 2 * margin_x;
-    layout.spectrum_height = (int)(height * 0.365f);
+    layout.spectrum_height = (int)(height * 0.310f);
     layout.spectrum_fullscreen = false;
 
     /* Progress bar: sleek hairline under track metadata */
@@ -467,6 +467,9 @@ SRError sr_radio_run(SRRadio *radio) {
 
             /* Render frame */
             const float *bars = sr_spectrum_get_bars(radio->spectrum);
+            const SRSpectrumElements *elements = sr_spectrum_get_elements(radio->spectrum);
+            const float *bar_perc = sr_spectrum_get_bar_percussive(radio->spectrum);
+            sr_renderer_set_elements(radio->renderer, elements, bar_perc, radio->config.spectrum_bars);
             sr_renderer_draw_frame(radio->renderer, bars, radio->config.spectrum_bars);
 
             /* Get RGBA data */

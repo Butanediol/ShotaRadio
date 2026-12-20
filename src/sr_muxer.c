@@ -59,7 +59,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->sws_ctx = sws_getContext(
         video_width, video_height, AV_PIX_FMT_RGBA,
         video_width, video_height, AV_PIX_FMT_YUV420P,
-        SWS_FAST_BILINEAR, NULL, NULL, NULL
+        SWS_AREA | SWS_ACCURATE_RND, NULL, NULL, NULL
     );
     if (!muxer->sws_ctx) {
         sr_set_error("Failed to create RGBA to YUV converter");

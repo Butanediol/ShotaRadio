@@ -68,6 +68,79 @@ static inline uint32_t lerp_argb(uint32_t c0, uint32_t c1, float t) {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+/* Linear-light sRGB text blending LUTs (initialized once in sr_renderer_create) */
+static bool g_text_luts_ready = false;
+static uint16_t g_srgb_to_lin12[256];
+static uint8_t g_lin12_to_srgb[4096];
+static uint8_t g_small_stem_lut[256];
+
+static void init_text_luts(void) {
+    if (g_text_luts_ready) return;
+    /* CoreText-style display gamma 1.45 avoids dark-mode light-on-dark bloom */
+    const float blend_gamma = 1.45f;
+    for (int i = 0; i < 256; i++) {
+        float x = (float)i / 255.0f;
+        g_srgb_to_lin12[i] = (uint16_t)(powf(x, blend_gamma) * 4095.0f + 0.5f);
+
+        /* Monotonic stem-darkening curve preserves thin display-serif hairlines ('#', '+', 'H') */
+        g_small_stem_lut[i] = clamp_u8(powf(x, 0.55f) * 255.0f);
+    }
+    for (int i = 0; i < 4096; i++) {
+        float x = (float)i / 4095.0f;
+        int v = (int)(powf(x, 1.0f / blend_gamma) * 255.0f + 0.5f);
+        g_lin12_to_srgb[i] = (uint8_t)(v > 255 ? 255 : v);
+    }
+    g_text_luts_ready = true;
+}
+
+/* One-time 3x3 unsharp-mask pass on baked glyph bitmaps (zero per-frame cost) */
+static void sharpen_glyph_bitmap(uint8_t *bmp, int w, int h, float amount) {
+    if (!bmp || w < 3 || h < 3 || amount <= 0.0f) return;
+    size_t n = (size_t)w * (size_t)h;
+    uint8_t *src = malloc(n);
+    if (!src) return;
+    memcpy(src, bmp, n);
+
+    for (int y = 0; y < h; y++) {
+        int y0 = y > 0 ? y - 1 : 0;
+        int y1 = y + 1 < h ? y + 1 : h - 1;
+        for (int x = 0; x < w; x++) {
+            int x0 = x > 0 ? x - 1 : 0;
+            int x1 = x + 1 < w ? x + 1 : w - 1;
+            int sum =
+                src[y0 * w + x0] + src[y0 * w + x] + src[y0 * w + x1] +
+                src[y  * w + x0] + src[y  * w + x] + src[y  * w + x1] +
+                src[y1 * w + x0] + src[y1 * w + x] + src[y1 * w + x1];
+            float blur = (float)sum / 9.0f;
+            float center = (float)src[y * w + x];
+            float sharp = center + amount * (center - blur);
+            bmp[y * w + x] = clamp_u8(sharp);
+        }
+    }
+    free(src);
+}
+
+/* Linear-light SRC_OVER for crisp anti-aliased text on opaque RGBA destinations */
+static inline void blend_pixel_text_linear(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (a == 0) return;
+    if (a == 255) {
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = 255;
+        return;
+    }
+    uint32_t alpha = a;
+    uint32_t inv = 255u - alpha;
+    uint32_t rl = (g_srgb_to_lin12[r] * alpha + g_srgb_to_lin12[dst[0]] * inv + 127u) / 255u;
+    uint32_t gl = (g_srgb_to_lin12[g] * alpha + g_srgb_to_lin12[dst[1]] * inv + 127u) / 255u;
+    uint32_t bl = (g_srgb_to_lin12[b] * alpha + g_srgb_to_lin12[dst[2]] * inv + 127u) / 255u;
+    dst[0] = g_lin12_to_srgb[rl > 4095u ? 4095u : rl];
+    dst[1] = g_lin12_to_srgb[gl > 4095u ? 4095u : gl];
+    dst[2] = g_lin12_to_srgb[bl > 4095u ? 4095u : bl];
+    dst[3] = 255;
+}
+
 /* Porter-Duff SRC_OVER for opaque destination RGBA buffer */
 static inline void blend_pixel_src_over(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 0) return;
@@ -707,6 +780,7 @@ static uint8_t *render_text(stbtt_fontinfo *font, float scale,
         }
     }
 
+    sharpen_glyph_bitmap(bitmap, text_width, text_height, 0.30f);
     *out_width = text_width;
     *out_height = text_height;
     return bitmap;
@@ -717,28 +791,10 @@ static void draw_text_crisp(SRFrameBuffer *fb, int x, int y,
                             uint32_t color, bool is_overlay) {
     if (!fb || !fb->data || !alpha || w <= 0 || h <= 0) return;
 
-    /* Ultra-subtle sharp 1px vertical micro-contrast drop */
-    for (int py = 0; py < h; py++) {
-        int dy = y + py + 1;
-        if (dy < 0 || dy >= fb->height) continue;
-        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
-        const uint8_t *srow = alpha + (size_t)py * (size_t)w;
-        for (int px = 0; px < w; px++) {
-            int dx = x + px;
-            if (dx < 0 || dx >= fb->width) continue;
-            uint8_t sa = clamp_u8((float)srow[px] * 0.22f);
-            if (sa > 0) {
-                uint8_t *dp = drow + (size_t)dx * 4;
-                if (is_overlay) blend_pixel_overlay(dp, 0, 0, 0, sa);
-                else blend_pixel_src_over(dp, 0, 0, 0, sa);
-            }
-        }
-    }
-
     uint8_t r = color_r(color);
     uint8_t g = color_g(color);
     uint8_t b = color_b(color);
-    float ca = (float)color_a(color) / 255.0f;
+    uint32_t ca = color_a(color);
 
     for (int py = 0; py < h; py++) {
         int dy = y + py;
@@ -748,11 +804,11 @@ static void draw_text_crisp(SRFrameBuffer *fb, int x, int y,
         for (int px = 0; px < w; px++) {
             int dx = x + px;
             if (dx < 0 || dx >= fb->width) continue;
-            uint8_t a = (uint8_t)((float)srow[px] * ca + 0.5f);
+            uint8_t a = (uint8_t)((srow[px] * ca + 127u) / 255u);
             if (a > 0) {
                 uint8_t *dp = drow + (size_t)dx * 4;
                 if (is_overlay) blend_pixel_overlay(dp, r, g, b, a);
-                else blend_pixel_src_over(dp, r, g, b, a);
+                else blend_pixel_text_linear(dp, r, g, b, a);
             }
         }
     }
@@ -860,15 +916,147 @@ static void draw_time_str(SRFrameBuffer *fb, const SRRenderer *renderer,
                 for (int px = 0; px < gw; px++) {
                     int dx = cell_x + px;
                     if (dx < 0 || dx >= fb->width) continue;
-                    uint8_t a = (uint8_t)((float)srow[px] * opacity + 0.5f);
+                    uint32_t op_u8 = (uint32_t)clamp_u8(opacity * 255.0f);
+                    uint8_t stem = g_small_stem_lut[srow[px]];
+                    uint8_t a = (uint8_t)((stem * op_u8 + 127u) / 255u);
                     if (a > 0) {
-                        blend_pixel_src_over(drow + (size_t)dx * 4, r, g, b, a);
+                        blend_pixel_text_linear(drow + (size_t)dx * 4, r, g, b, a);
                     }
                 }
             }
         }
         cur_x += adv;
     }
+}
+
+static const char *const NOTE_NAMES[12] = {
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
+};
+
+static int midi_from_hz(float hz) {
+    if (hz <= 1.0f) return 0;
+    return clampi((int)roundf(69.0f + 12.0f * log2f(hz / 440.0f)), 12, 120);
+}
+
+static void format_midi_note(int midi, char *buf, size_t n) {
+    if (!buf || n == 0) return;
+    if (midi < 12 || midi > 120) {
+        buf[0] = '\0';
+        return;
+    }
+    int pc = midi % 12;
+    int oct = midi / 12 - 1;
+    snprintf(buf, n, "%s%d", NOTE_NAMES[pc], oct);
+}
+
+static void format_freq_short(float hz, char *buf, size_t n) {
+    if (!buf || n == 0) return;
+    if (hz < 1.0f) {
+        snprintf(buf, n, "--");
+    } else if (hz < 1000.0f) {
+        snprintf(buf, n, "%dHz", (int)(hz + 0.5f));
+    } else {
+        snprintf(buf, n, "%.1fkHz", hz / 1000.0f);
+    }
+}
+
+static inline int hud_char_index(char ch) {
+    unsigned char uc = (unsigned char)ch;
+    if (uc < 32 || uc > 126) return -1;
+    return (int)uc - 32;
+}
+
+static void build_hud_atlas(SRRenderer *renderer) {
+    stbtt_fontinfo *font = renderer->font_info;
+    float scale = renderer->font_scale_hud;
+
+    int ascent, descent, line_gap;
+    stbtt_GetFontVMetrics(font, &ascent, &descent, &line_gap);
+    renderer->hud_ascent = (int)ceilf((float)ascent * scale);
+
+    int max_digit_adv = 0;
+    for (int i = 0; i < SR_HUD_GLYPH_COUNT; i++) {
+        int ch = 32 + i;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(font, ch, &adv, &lsb);
+        int scaled_adv = (int)ceilf((float)adv * scale);
+        renderer->hud_glyph_adv[i] = scaled_adv;
+        if (ch >= '0' && ch <= '9' && scaled_adv > max_digit_adv) {
+            max_digit_adv = scaled_adv;
+        }
+
+        int x0, y0, x1, y1;
+        stbtt_GetCodepointBitmapBox(font, ch, scale, scale, &x0, &y0, &x1, &y1);
+        int gw = x1 - x0;
+        int gh = y1 - y0;
+        renderer->hud_glyph_w[i] = gw;
+        renderer->hud_glyph_h[i] = gh;
+        renderer->hud_glyph_xoff[i] = x0;
+        renderer->hud_glyph_yoff[i] = y0;
+
+        if (gw > 0 && gh > 0) {
+            renderer->hud_glyphs[i] = calloc((size_t)gw * (size_t)gh, 1);
+            if (renderer->hud_glyphs[i]) {
+                stbtt_MakeCodepointBitmap(font, renderer->hud_glyphs[i], gw, gh,
+                                          gw, scale, scale, ch);
+            }
+        }
+    }
+    renderer->hud_digit_adv = max_digit_adv;
+}
+
+static int measure_hud_str(const SRRenderer *renderer, const char *str) {
+    int width = 0;
+    for (const char *p = str; *p; p++) {
+        int idx = hud_char_index(*p);
+        if (idx < 0) continue;
+        bool is_digit = (*p >= '0' && *p <= '9');
+        width += is_digit ? renderer->hud_digit_adv : renderer->hud_glyph_adv[idx];
+    }
+    return width;
+}
+
+static int draw_hud_str(SRFrameBuffer *fb, const SRRenderer *renderer,
+                        int x, int y, const char *str,
+                        uint32_t color, float opacity) {
+    uint8_t r = color_r(color);
+    uint8_t g = color_g(color);
+    uint8_t b = color_b(color);
+    int cur_x = x;
+    int baseline_y = y + renderer->hud_ascent;
+
+    for (const char *p = str; *p; p++) {
+        int idx = hud_char_index(*p);
+        if (idx < 0) continue;
+        bool is_digit = (*p >= '0' && *p <= '9');
+        int adv = is_digit ? renderer->hud_digit_adv : renderer->hud_glyph_adv[idx];
+
+        const uint8_t *bmp = renderer->hud_glyphs[idx];
+        int gw = renderer->hud_glyph_w[idx];
+        int gh = renderer->hud_glyph_h[idx];
+        if (bmp && gw > 0 && gh > 0) {
+            int cell_x = cur_x + (is_digit ? (adv - gw) / 2 : renderer->hud_glyph_xoff[idx]);
+            int cell_y = baseline_y + renderer->hud_glyph_yoff[idx];
+            for (int py = 0; py < gh; py++) {
+                int dy = cell_y + py;
+                if (dy < 0 || dy >= fb->height) continue;
+                uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+                const uint8_t *srow = bmp + (size_t)py * (size_t)gw;
+                for (int px = 0; px < gw; px++) {
+                    int dx = cell_x + px;
+                    if (dx < 0 || dx >= fb->width) continue;
+                    uint32_t op_u8 = (uint32_t)clamp_u8(opacity * 255.0f);
+                    uint8_t stem = g_small_stem_lut[srow[px]];
+                    uint8_t a = (uint8_t)((stem * op_u8 + 127u) / 255u);
+                    if (a > 0) {
+                        blend_pixel_text_linear(drow + (size_t)dx * 4, r, g, b, a);
+                    }
+                }
+            }
+        }
+        cur_x += adv;
+    }
+    return cur_x;
 }
 
 /* ===== Visualizer LUTs ===== */
@@ -1124,15 +1312,196 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
 
     /* Crisp hairline baseline aligned directly under spectrum bars */
     if (!fullscreen) {
-        int baseline_y = renderer->layout.spectrum_y + renderer->layout.spectrum_height;
+        int spec_y = renderer->layout.spectrum_y;
+        int spec_h = renderer->layout.spectrum_height;
+        int baseline_y = spec_y + spec_h;
         int bl_x = renderer->spec_total_w > 0 ? renderer->spec_origin_x : renderer->layout.spectrum_x;
         int bl_w = renderer->spec_total_w > 0 ? renderer->spec_total_w : renderer->layout.spectrum_width;
+
+        /* Mastering-scope vertical octave gridlines & frequency axis ticks */
+        static const float grid_freqs[9] = {
+            63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 15000.0f
+        };
+        static const char *const grid_labels[9] = {
+            "63", "125", "250", "500", "1k", "2k", "4k", "8k", "15k"
+        };
+        float log_span = logf(15500.0f / 32.0f);
+        for (int g = 0; g < 9; g++) {
+            float t = clampf(logf(grid_freqs[g] / 32.0f) / log_span, 0.0f, 1.0f);
+            int gx = bl_x + (int)(t * (float)(bl_w - 1) + 0.5f);
+            if (g >= 1 && g <= 6) {
+                fill_rect_blend(&base, gx, spec_y, 1, spec_h, 0x0AFFFFFFu, false);
+            }
+            fill_rect_blend(&base, gx, baseline_y + 1, 1, 4, 0x38FFFFFFu, false);
+            int lw = measure_hud_str(renderer, grid_labels[g]);
+            int lx = clampi(gx - lw / 2, bl_x, bl_x + bl_w - lw);
+            draw_hud_str(&base, renderer, lx, baseline_y + 7,
+                         grid_labels[g], renderer->colors.text, 0.42f);
+        }
+
         draw_baseline_hairline(&base, bl_x, baseline_y, bl_w);
+
+        /* Spectrogram header geometry & static labels / 12-semitone chromagram slots */
+        int hdr_offset = (int)((float)h * 0.032f);
+        if (hdr_offset < 28) hdr_offset = 28;
+        int hdr_y = spec_y - hdr_offset;
+        renderer->spec_hdr_visible = (hdr_y >= 10) && (bl_w >= 480);
+        if (renderer->spec_hdr_visible) {
+            renderer->spec_hdr_y = hdr_y;
+            int cb_w = clampi(bl_w / 145, 7, 11);
+            int cb_gap = 3;
+            int cb_h = renderer->hud_ascent + 2;
+            if (cb_h < 14) cb_h = 14;
+            int total_cw = 12 * cb_w + 11 * cb_gap;
+            renderer->chroma_bar_w = cb_w;
+            renderer->chroma_bar_gap = cb_gap;
+            renderer->chroma_bar_h = cb_h;
+            renderer->chroma_x = bl_x + bl_w - total_cw;
+            renderer->chroma_y = hdr_y;
+
+            for (int pc = 0; pc < 12; pc++) {
+                int cx = renderer->chroma_x + pc * (cb_w + cb_gap);
+                fill_rect_blend(&base, cx, renderer->chroma_y, cb_w, cb_h, 0x12FFFFFFu, false);
+            }
+
+            /* Fixed non-jittering header columns */
+            static const char *const col_labels[4] = { "KEY ", "CHORD ", "PEAK ", "CENTROID " };
+            int lbl_w[4];
+            for (int c = 0; c < 4; c++) lbl_w[c] = measure_hud_str(renderer, col_labels[c]);
+            int key_val_max_w = measure_hud_str(renderer, "F# MIN");
+            int chord_val_max_w = measure_hud_str(renderer, "Ab MIN");
+            int peak_note_max_w = measure_hud_str(renderer, "C#8 ");
+            int freq_max_w = measure_hud_str(renderer, "15.5kHz");
+            int col_gap = clampi((int)((float)bl_w * 0.022f), 18, 36);
+            int pip_w = 8;
+
+            int cx = bl_x;
+            int col_total_w[4] = {
+                pip_w + lbl_w[0] + key_val_max_w,
+                lbl_w[1] + chord_val_max_w,
+                lbl_w[2] + peak_note_max_w + freq_max_w,
+                lbl_w[3] + freq_max_w
+            };
+
+            int div_y = hdr_y + renderer->hud_ascent / 2 - 5;
+            int vis_cols = 0;
+            for (int c = 0; c < 4; c++) {
+                if (c == 3 && cx + col_total_w[c] + 24 > renderer->chroma_x) break;
+                if (cx + col_total_w[c] + 12 > renderer->chroma_x) break;
+
+                renderer->spec_hdr_col_x[c] = cx;
+                if (c == 0) {
+                    fill_rect_blend(&base, cx, div_y, 2, 10, renderer->colors.spectrum_peak, false);
+                    draw_hud_str(&base, renderer, cx + pip_w, hdr_y,
+                                 col_labels[c], renderer->colors.text, 0.66f);
+                    renderer->spec_hdr_val_x[c] = cx + pip_w + lbl_w[c];
+                } else {
+                    int div_x = cx - col_gap / 2;
+                    fill_rect_blend(&base, div_x, div_y, 1, 10, 0x29FFFFFFu, false);
+                    draw_hud_str(&base, renderer, cx, hdr_y,
+                                 col_labels[c], renderer->colors.text, 0.66f);
+                    renderer->spec_hdr_val_x[c] = cx + lbl_w[c];
+                    if (c == 2) {
+                        renderer->spec_hdr_peak_hz_x = renderer->spec_hdr_val_x[c] + peak_note_max_w;
+                    }
+                }
+                cx += col_total_w[c] + col_gap;
+                vis_cols++;
+            }
+            renderer->spec_hdr_cols_visible = vis_cols;
+        }
+
+        /* Unified hard-edged element telemetry strip below frequency axis (KICK, BASS, SNARE, HATS + H/P) */
+        int hud_gap_top = (int)((float)h * 0.020f);
+        if (hud_gap_top < 18) hud_gap_top = 18;
+        int hud_y = baseline_y + renderer->hud_ascent + hud_gap_top;
+        renderer->hud_visible = (hud_y + renderer->hud_ascent + 8 <= h) && (bl_w >= 480);
+        renderer->hud_show_freq = false;
+
+        if (renderer->hud_visible) {
+            static const char *const labels[4] = { "KICK", "BASS", "SNARE", "HATS" };
+            static const char *const freq_samples[4] = { "145Hz", "C#4", "5.5kHz", "15.0kHz" };
+            int meter_h = 4;
+            int meter_y = hud_y + renderer->hud_ascent / 2 - 1;
+
+            int hp_text_max_w = measure_hud_str(renderer, "H 100% / P 100%");
+            int hp_bar_w = clampi((int)((float)bl_w * 0.06f), 56, 104);
+            int hp_text_x = bl_x + bl_w - hp_text_max_w;
+            int hp_bar_x = hp_text_x - 10 - hp_bar_w;
+            int hp_section_w = (bl_x + bl_w) - hp_bar_x;
+
+            int section_gap = clampi((int)((float)bl_w * 0.025f), 16, 40);
+            int elem_area_w = bl_w - hp_section_w - section_gap;
+            int slot_w = elem_area_w / 4;
+            int db_max_w = measure_hud_str(renderer, "+5.5dB");
+
+            int lbl_w[4];
+            int freq_w[4];
+            int max_fixed_with_freq = 0;
+            int max_fixed_no_freq = 0;
+            for (int s = 0; s < 4; s++) {
+                lbl_w[s] = measure_hud_str(renderer, labels[s]);
+                freq_w[s] = measure_hud_str(renderer, freq_samples[s]);
+                int fw_with = 8 + lbl_w[s] + 8 + freq_w[s] + 8 + 10 + db_max_w + 16;
+                int fw_no   = 8 + lbl_w[s] + 8 + 10 + db_max_w + 16;
+                if (fw_with > max_fixed_with_freq) max_fixed_with_freq = fw_with;
+                if (fw_no > max_fixed_no_freq) max_fixed_no_freq = fw_no;
+            }
+
+            int avail_with_freq = slot_w - max_fixed_with_freq;
+            int meter_w;
+            if (avail_with_freq >= 34) {
+                renderer->hud_show_freq = true;
+                meter_w = clampi(avail_with_freq, 34, 112);
+            } else {
+                renderer->hud_show_freq = false;
+                meter_w = clampi(slot_w - max_fixed_no_freq, 34, 124);
+            }
+
+            int tick_y = meter_y - 3;
+
+            renderer->hud_y = hud_y;
+            renderer->hud_meter_y = meter_y;
+            renderer->hud_meter_w = meter_w;
+            renderer->hud_meter_h = meter_h;
+            renderer->hud_hp_bar_x = hp_bar_x;
+            renderer->hud_hp_bar_w = hp_bar_w;
+            renderer->hud_hp_text_x = hp_text_x;
+
+            for (int s = 0; s < 4; s++) {
+                int sx = bl_x + s * slot_w;
+                renderer->hud_tick_x[s] = sx;
+                fill_rect_blend(&base, sx, tick_y, 2, 10, 0x1FFFFFFFu, false);
+
+                draw_hud_str(&base, renderer, sx + 8, hud_y,
+                             labels[s], renderer->colors.text, 0.68f);
+
+                int mx;
+                if (renderer->hud_show_freq) {
+                    renderer->hud_freq_x[s] = sx + 8 + lbl_w[s] + 8;
+                    mx = renderer->hud_freq_x[s] + freq_w[s] + 8;
+                } else {
+                    renderer->hud_freq_x[s] = 0;
+                    mx = sx + 8 + lbl_w[s] + 8;
+                }
+                renderer->hud_meter_x[s] = mx;
+                fill_rect_blend(&base, mx, meter_y, meter_w, meter_h, 0x1FFFFFFFu, false);
+
+                renderer->hud_db_x[s] = mx + meter_w + 10;
+            }
+
+            /* Static H/P track background */
+            fill_rect_blend(&base, hp_bar_x, meter_y, hp_bar_w, meter_h, 0x1FFFFFFFu, false);
+        }
+
         renderer->overlay_x = 0;
         renderer->overlay_y = 0;
         renderer->overlay_w = 0;
         renderer->overlay_h = 0;
     } else {
+        renderer->hud_visible = false;
+        renderer->hud_show_freq = false;
+        renderer->spec_hdr_visible = false;
         renderer->overlay_x = 0;
         renderer->overlay_y = 0;
         renderer->overlay_w = w;
@@ -1154,6 +1523,8 @@ SRRenderer *sr_renderer_create(int width, int height,
         sr_set_error("Failed to allocate renderer");
         return NULL;
     }
+
+    init_text_luts();
 
     /* Initialize frame buffer (RGBA) */
     renderer->frame.width = width;
@@ -1233,19 +1604,24 @@ SRRenderer *sr_renderer_create(int width, int height,
         return NULL;
     }
 
-    /* Calculate font scales */
-    renderer->font_scale_title = stbtt_ScaleForPixelHeight(
+    /* Calculate font scales using em-to-pixels so fonts with generous ascenders/descenders (e.g. NewYork.ttf) stay crisp and readable */
+    renderer->font_scale_title = stbtt_ScaleForMappingEmToPixels(
         renderer->font_info, layout->title_font_size);
-    renderer->font_scale_artist = stbtt_ScaleForPixelHeight(
+    renderer->font_scale_artist = stbtt_ScaleForMappingEmToPixels(
         renderer->font_info, layout->artist_font_size);
-    renderer->font_scale_album = stbtt_ScaleForPixelHeight(
+    renderer->font_scale_album = stbtt_ScaleForMappingEmToPixels(
         renderer->font_info, layout->artist_font_size * 0.78f);
-    float time_px = (float)height * 0.020f;
-    if (time_px < 14.0f) time_px = 14.0f;
-    renderer->font_scale_time = stbtt_ScaleForPixelHeight(renderer->font_info, time_px);
+    float time_px = (float)height * 0.021f;
+    if (time_px < 16.0f) time_px = 16.0f;
+    renderer->font_scale_time = stbtt_ScaleForMappingEmToPixels(renderer->font_info, time_px);
 
-    /* Build tabular digit glyph atlas once */
+    float hud_px = (float)height * 0.0185f;
+    if (hud_px < 15.0f) hud_px = 15.0f;
+    renderer->font_scale_hud = stbtt_ScaleForMappingEmToPixels(renderer->font_info, hud_px);
+
+    /* Build tabular digit & HUD glyph atlases once */
     build_time_atlas(renderer);
+    build_hud_atlas(renderer);
 
     SR_LOG_DEBUG("Created renderer: %dx%d", width, height);
 
@@ -1266,8 +1642,12 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     for (int i = 0; i < 11; i++) {
         free(renderer->time_glyphs[i]);
     }
+    for (int i = 0; i < SR_HUD_GLYPH_COUNT; i++) {
+        free(renderer->hud_glyphs[i]);
+    }
 
     free(renderer->bar_grad_lut);
+    free(renderer->bar_percussive_copy);
 
     free(renderer);
 }
@@ -1419,6 +1799,35 @@ void sr_renderer_set_position(SRRenderer *renderer, int64_t position_ms, int64_t
     renderer->current_duration_ms = duration_ms;
 }
 
+void sr_renderer_set_elements(SRRenderer *renderer,
+                              const SRSpectrumElements *elements,
+                              const float *bar_percussive,
+                              int num_bars) {
+    if (!renderer) return;
+    if (elements) {
+        renderer->elements = *elements;
+        renderer->has_elements = true;
+    } else {
+        renderer->has_elements = false;
+    }
+
+    if (bar_percussive && num_bars > 0) {
+        if (num_bars > renderer->bar_perc_cap) {
+            float *buf = realloc(renderer->bar_percussive_copy, (size_t)num_bars * sizeof(float));
+            if (buf) {
+                renderer->bar_percussive_copy = buf;
+                renderer->bar_perc_cap = num_bars;
+            }
+        }
+        if (num_bars <= renderer->bar_perc_cap) {
+            memcpy(renderer->bar_percussive_copy, bar_percussive, (size_t)num_bars * sizeof(float));
+            renderer->bar_perc_count = num_bars;
+        }
+    } else {
+        renderer->bar_perc_count = 0;
+    }
+}
+
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars) {
     if (!renderer) return;
 
@@ -1458,10 +1867,6 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         int peak_g = color_g(renderer->colors.spectrum_peak);
         int peak_b = color_b(renderer->colors.spectrum_peak);
         int peak_a = fullscreen ? 110 : 245;
-        int peak_inv = 255 - peak_a;
-        int peak_sr = peak_r * peak_a + 127;
-        int peak_sg = peak_g * peak_a + 127;
-        int peak_sb = peak_b * peak_a + 127;
 
         for (int i = 0; i < num_bars; i++) {
             float val = clampf(bars[i], 0.0f, 1.0f);
@@ -1479,16 +1884,36 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
             int top_y = baseline_y - bar_h;
             int top_edge_rows = (!is_resting) ? (bar_h < 2 ? bar_h : 2) : 0;
 
-            /* Crisp 2px precision top edge inside active bar */
-            for (int ry = 0; ry < top_edge_rows; ry++) {
-                int py = top_y + ry;
-                if (py < 0 || py >= fb->height) continue;
-                uint8_t *drow = fb->data + (size_t)py * (size_t)fb->stride + (size_t)px0 * 4;
-                for (int px = px0; px < px1; px++) {
-                    drow[0] = (uint8_t)((peak_sr + drow[0] * peak_inv) / 255);
-                    drow[1] = (uint8_t)((peak_sg + drow[1] * peak_inv) / 255);
-                    drow[2] = (uint8_t)((peak_sb + drow[2] * peak_inv) / 255);
-                    drow += 4;
+            /* Crisp 2px precision top edge inside active bar (flashes brighter on percussive hits) */
+            if (top_edge_rows > 0) {
+                int tr = peak_r;
+                int tg = peak_g;
+                int tb = peak_b;
+                int ta = peak_a;
+                if (renderer->bar_perc_count == num_bars) {
+                    float perc = clampf(renderer->bar_percussive_copy[i], 0.0f, 1.0f);
+                    if (perc > 0.50f) {
+                        float k = (perc - 0.50f) / 0.50f;
+                        tr = (int)((float)tr + (255.0f - (float)tr) * (0.65f * k) + 0.5f);
+                        tg = (int)((float)tg + (255.0f - (float)tg) * (0.65f * k) + 0.5f);
+                        tb = (int)((float)tb + (255.0f - (float)tb) * (0.65f * k) + 0.5f);
+                        if (!fullscreen) ta = 255;
+                    }
+                }
+                int t_inv = 255 - ta;
+                int t_sr = tr * ta + 127;
+                int t_sg = tg * ta + 127;
+                int t_sb = tb * ta + 127;
+                for (int ry = 0; ry < top_edge_rows; ry++) {
+                    int py = top_y + ry;
+                    if (py < 0 || py >= fb->height) continue;
+                    uint8_t *drow = fb->data + (size_t)py * (size_t)fb->stride + (size_t)px0 * 4;
+                    for (int px = px0; px < px1; px++) {
+                        drow[0] = (uint8_t)((t_sr + drow[0] * t_inv) / 255);
+                        drow[1] = (uint8_t)((t_sg + drow[1] * t_inv) / 255);
+                        drow[2] = (uint8_t)((t_sb + drow[2] * t_inv) / 255);
+                        drow += 4;
+                    }
                 }
             }
 
@@ -1554,6 +1979,215 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         format_time_str(renderer->current_position_ms, elapsed_str, sizeof(elapsed_str));
         draw_time_str(fb, renderer, renderer->prog_x, renderer->time_y,
                       elapsed_str, renderer->colors.text, 0.58f);
+    }
+
+    /* On-spectrogram annotations: header, chromagram, active baseline, centroid needle, peak callouts */
+    if (!renderer->layout.spectrum_fullscreen && renderer->has_elements &&
+        bars && num_bars > 0 && renderer->spec_bar_w > 0) {
+        const SRSpectrumElements *el = &renderer->elements;
+        int spec_h = renderer->layout.spectrum_height;
+        int baseline_y = renderer->spec_baseline_y;
+        int origin_x = renderer->spec_origin_x;
+        int bar_w = renderer->spec_bar_w;
+        int gap = renderer->spec_bar_gap;
+        int bl_x = renderer->spec_total_w > 0 ? origin_x : renderer->layout.spectrum_x;
+        int bl_w = renderer->spec_total_w > 0 ? renderer->spec_total_w : renderer->layout.spectrum_width;
+
+        float boosts[5] = {
+            el->kick_boost_db, el->bass_boost_db, el->chords_boost_db,
+            el->snare_boost_db, el->hats_boost_db
+        };
+
+        /* 1. Spectrogram Header: fixed non-jittering value columns + 12-semitone chromagram */
+        if (renderer->spec_hdr_visible) {
+            int hy = renderer->spec_hdr_y;
+            char val[32];
+
+            if (renderer->spec_hdr_cols_visible >= 1) {
+                if (el->key_root >= 0 && el->key_root < 12) {
+                    snprintf(val, sizeof(val), "%s %s",
+                             NOTE_NAMES[el->key_root], el->key_is_minor ? "MIN" : "MAJ");
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[0], hy,
+                                 val, renderer->colors.text, 0.96f);
+                } else {
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[0], hy,
+                                 "--", renderer->colors.text, 0.45f);
+                }
+            }
+
+            if (renderer->spec_hdr_cols_visible >= 2) {
+                if (el->chord_root >= 0 && el->chord_root < 12 && el->chord_confidence > 0.18f) {
+                    snprintf(val, sizeof(val), "%s %s",
+                             NOTE_NAMES[el->chord_root], el->chord_is_minor ? "MIN" : "MAJ");
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[1], hy,
+                                 val, renderer->colors.text, 0.90f);
+                } else {
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[1], hy,
+                                 "--", renderer->colors.text, 0.45f);
+                }
+            }
+
+            if (renderer->spec_hdr_cols_visible >= 3) {
+                if (el->dominant_freq_hz > 1.0f) {
+                    char note_buf[12], freq_buf[16];
+                    format_midi_note(el->dominant_midi, note_buf, sizeof(note_buf));
+                    format_freq_short(el->dominant_freq_hz, freq_buf, sizeof(freq_buf));
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[2], hy,
+                                 note_buf, renderer->colors.text, 0.88f);
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_peak_hz_x, hy,
+                                 freq_buf, renderer->colors.text, 0.82f);
+                } else {
+                    draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[2], hy,
+                                 "--", renderer->colors.text, 0.45f);
+                }
+            }
+
+            if (renderer->spec_hdr_cols_visible >= 4) {
+                format_freq_short(el->centroid_hz, val, sizeof(val));
+                draw_hud_str(fb, renderer, renderer->spec_hdr_val_x[3], hy,
+                             val, renderer->colors.text, 0.80f);
+            }
+
+            /* 12-semitone pitch-class chromagram (C..B) */
+            for (int pc = 0; pc < 12; pc++) {
+                int cx = renderer->chroma_x + pc * (renderer->chroma_bar_w + renderer->chroma_bar_gap);
+                float cval = clampf(el->chroma[pc], 0.0f, 1.0f);
+                int ch = (int)(cval * (float)renderer->chroma_bar_h + 0.5f);
+                if (ch < 1) ch = 1;
+                if (ch > renderer->chroma_bar_h) ch = renderer->chroma_bar_h;
+                int cy = renderer->chroma_y + renderer->chroma_bar_h - ch;
+
+                bool is_highlight = (pc == el->key_root) ||
+                                    (pc == el->chord_root && el->chord_confidence > 0.18f);
+                uint32_t cc = is_highlight ? renderer->colors.spectrum_peak : renderer->colors.spectrum;
+                uint8_t ca = clamp_u8((0.35f + 0.65f * cval) * 255.0f);
+                fill_rect_blend(fb, cx, cy, renderer->chroma_bar_w, ch,
+                                (cc & 0x00FFFFFFu) | ((uint32_t)ca << 24), false);
+
+                if (pc == el->key_root) {
+                    fill_rect_blend(fb, cx, renderer->chroma_y + renderer->chroma_bar_h + 2,
+                                    renderer->chroma_bar_w, 2, renderer->colors.spectrum_peak, false);
+                }
+            }
+        }
+
+        /* 2. Live baseline active-zone highlights & spectral centroid needle */
+        for (int e = 0; e < 5; e++) {
+            if (boosts[e] <= 0.8f) continue;
+            int center_bar = clampi((int)roundf(el->elem_bar[e]), 0, num_bars - 1);
+            int b0 = clampi(center_bar - 2, 0, num_bars - 1);
+            int b1 = clampi(center_bar + 2, 0, num_bars - 1);
+            int seg_x = origin_x + b0 * (bar_w + gap);
+            int seg_w = (b1 - b0 + 1) * bar_w + (b1 - b0) * gap;
+            float a_f = clampf((boosts[e] - 0.5f) / 3.0f, 0.25f, 0.90f);
+            uint32_t seg_c = (renderer->colors.spectrum_peak & 0x00FFFFFFu) |
+                             ((uint32_t)clamp_u8(a_f * 255.0f) << 24);
+            fill_rect_blend(fb, seg_x, baseline_y, seg_w, 2, seg_c, false);
+        }
+
+        if (num_bars > 1 && el->centroid_hz > 1.0f) {
+            float cn = clampf(el->centroid_bar / (float)(num_bars - 1), 0.0f, 1.0f);
+            int cent_x = bl_x + (int)(cn * (float)(bl_w - 2) + 0.5f);
+            fill_rect_blend(fb, cent_x, baseline_y - 4, 2, 9,
+                            (renderer->colors.text & 0x00FFFFFFu) | 0xE6000000u, false);
+        }
+
+        /* 3. Unobtrusive 3x3 anchor pips on live peak bar tips (KICK, CHORDS, SNARE, HATS) */
+        {
+            static const int pip_elems[4] = { 0, 2, 3, 4 };
+            uint32_t peak_rgb = renderer->colors.spectrum_peak & 0x00FFFFFFu;
+            for (int c = 0; c < 4; c++) {
+                int e = pip_elems[c];
+                float boost = boosts[e];
+                if (boost < 0.75f) continue;
+
+                float ebar = clampf(el->elem_bar[e], 0.0f, (float)(num_bars - 1));
+                int b_idx = clampi((int)roundf(ebar), 0, num_bars - 1);
+                int bar_h = (int)(clampf(bars[b_idx], 0.0f, 1.0f) * (float)spec_h + 0.5f);
+                if (bar_h < 2) bar_h = 2;
+                int anchor_x = origin_x + (int)(ebar * (float)(bar_w + gap) + 0.5f) + bar_w / 2;
+                int anchor_y = baseline_y - bar_h;
+
+                float fade = clampf((boost - 0.65f) / 1.00f, 0.55f, 1.0f);
+                uint32_t pip_c = peak_rgb | ((uint32_t)clamp_u8(0.95f * fade * 255.0f) << 24);
+                fill_rect_blend(fb, anchor_x - 1, anchor_y - 1, 3, 3, pip_c, false);
+            }
+        }
+    }
+
+    /* Draw unified hard-edged element telemetry strip (KICK, BASS, SNARE, HATS + H/P) */
+    if (renderer->hud_visible && renderer->has_elements) {
+        const SRSpectrumElements *el = &renderer->elements;
+        static const int slot_elem[4] = { 0, 1, 3, 4 }; /* KICK, BASS, SNARE, HATS */
+        float levels[4] = { el->kick, el->bass, el->snare, el->hats };
+        float boosts[4] = {
+            el->kick_boost_db, el->bass_boost_db,
+            el->snare_boost_db, el->hats_boost_db
+        };
+        int tick_y = renderer->hud_meter_y - 3;
+
+        for (int s = 0; s < 4; s++) {
+            float lvl = clampf(levels[s], 0.0f, 1.0f);
+            float db = boosts[s];
+
+            if (db > 0.6f) {
+                uint8_t ta = clamp_u8((0.40f + 0.60f * lvl) * 255.0f);
+                uint32_t tick_c = (renderer->colors.spectrum_peak & 0x00FFFFFFu) | ((uint32_t)ta << 24);
+                fill_rect_blend(fb, renderer->hud_tick_x[s], tick_y, 2, 10, tick_c, false);
+            }
+
+            if (renderer->hud_show_freq) {
+                char freq_str[20];
+                float hz = el->elem_freq_hz[slot_elem[s]];
+                if (s == 1) {
+                    int midi = midi_from_hz(hz);
+                    if (midi >= 12) {
+                        format_midi_note(midi, freq_str, sizeof(freq_str));
+                    } else {
+                        snprintf(freq_str, sizeof(freq_str), "--");
+                    }
+                } else {
+                    format_freq_short(hz, freq_str, sizeof(freq_str));
+                }
+                float freq_op = (db > 0.6f) ? 0.86f : 0.48f;
+                draw_hud_str(fb, renderer, renderer->hud_freq_x[s], renderer->hud_y,
+                             freq_str, renderer->colors.text, freq_op);
+            }
+
+            int fill_w = (int)(lvl * (float)renderer->hud_meter_w + 0.5f);
+            if (fill_w > 0) {
+                fill_rect_gradient_h(fb, renderer->hud_meter_x[s], renderer->hud_meter_y,
+                                     fill_w, renderer->hud_meter_h, renderer->hud_meter_w,
+                                     renderer->colors.spectrum,
+                                     renderer->colors.spectrum_peak);
+            }
+
+            char db_str[16];
+            snprintf(db_str, sizeof(db_str), "+%.1fdB", db);
+            float db_op = (db > 0.8f) ? 0.92f : 0.56f;
+            draw_hud_str(fb, renderer, renderer->hud_db_x[s], renderer->hud_y,
+                         db_str, renderer->colors.text, db_op);
+        }
+
+        /* Right-side H/P balance bar and readout */
+        float hr = clampf(el->harmonic_ratio, 0.0f, 1.0f);
+        int h_w = (int)(hr * (float)renderer->hud_hp_bar_w + 0.5f);
+        int p_w = renderer->hud_hp_bar_w - h_w;
+        if (h_w > 0) {
+            fill_rect_blend(fb, renderer->hud_hp_bar_x, renderer->hud_meter_y,
+                            h_w, renderer->hud_meter_h, renderer->colors.spectrum, false);
+        }
+        if (p_w > 0) {
+            fill_rect_blend(fb, renderer->hud_hp_bar_x + h_w, renderer->hud_meter_y,
+                            p_w, renderer->hud_meter_h, renderer->colors.spectrum_peak, false);
+        }
+
+        int h_pct = (int)(hr * 100.0f + 0.5f);
+        int p_pct = 100 - h_pct;
+        char hp_str[32];
+        snprintf(hp_str, sizeof(hp_str), "H %2d%% / P %2d%%", h_pct, p_pct);
+        draw_hud_str(fb, renderer, renderer->hud_hp_text_x, renderer->hud_y,
+                     hp_str, renderer->colors.text, 0.78f);
     }
 }
 
