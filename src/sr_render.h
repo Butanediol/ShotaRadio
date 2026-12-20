@@ -21,6 +21,13 @@ typedef struct SRFrameBuffer {
     int channels;        /* 3 for RGB, 4 for RGBA */
 } SRFrameBuffer;
 
+/* Per-row vertical shading factors for multi-focal-point spectrum bars */
+typedef struct SRBarRowShade {
+    uint16_t mul;    /* 0..256 vertical brightness scale */
+    uint16_t lift;   /* 0..256 top-end incandescent white lift */
+    uint8_t alpha;   /* base row alpha 190..248 */
+} SRBarRowShade;
+
 /* ===== Renderer ===== */
 
 typedef struct SRRenderer {
@@ -108,6 +115,9 @@ typedef struct SRRenderer {
     int spec_bar_w;
     int spec_bar_gap;
     uint32_t *bar_grad_lut;
+    uint32_t elem_colors[5];
+    uint32_t muted_bar_color;
+    SRBarRowShade *bar_row_shade;
 
     /* Cached hard-edged unified element telemetry strip geometry */
     bool hud_visible;

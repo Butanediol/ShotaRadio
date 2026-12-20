@@ -63,6 +63,22 @@ void sr_color_select_theme(
 );
 
 /**
+ * Derive 5 theme-harmonized focal element colors (kick, bass, chords, snare, hats)
+ * and a muted architectural slate bar color for non-focal regions.
+ *
+ * @param background Background color (ARGB) used for WCAG contrast checks
+ * @param spectrum Primary spectrum accent color (ARGB)
+ * @param out_elem_colors Output array of 5 ARGB colors
+ * @param out_muted_bar Output muted bar ARGB color
+ */
+void sr_color_select_element_colors(
+    uint32_t background,
+    uint32_t spectrum,
+    uint32_t out_elem_colors[5],
+    uint32_t *out_muted_bar
+);
+
+/**
  * Adjust color brightness by a factor.
  *
  * @param color Input color (ARGB)

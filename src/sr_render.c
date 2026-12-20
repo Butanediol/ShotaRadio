@@ -1093,16 +1093,19 @@ static void rebuild_spectrum_luts(SRRenderer *renderer, int num_bars) {
     renderer->spec_bar_w = bar_w;
     renderer->spec_bar_gap = gap;
 
-    /* Gradient LUT from bottom (0) to top (spec_h - 1) */
+    /* Gradient LUT & vertical row shading factors from bottom (0) to top (spec_h - 1) */
     free(renderer->bar_grad_lut);
     renderer->bar_grad_lut = NULL;
+    free(renderer->bar_row_shade);
+    renderer->bar_row_shade = NULL;
     if (spec_h > 0) {
+        float alpha_scale = renderer->layout.spectrum_fullscreen ? 0.38f : 1.0f;
+
         renderer->bar_grad_lut = malloc((size_t)spec_h * sizeof(uint32_t));
         if (renderer->bar_grad_lut) {
             uint32_t c_bot = sr_color_adjust_brightness(renderer->colors.spectrum, 0.78f);
             uint32_t c_mid = renderer->colors.spectrum;
             uint32_t c_top = renderer->colors.spectrum_peak;
-            float alpha_scale = renderer->layout.spectrum_fullscreen ? 0.38f : 1.0f;
 
             for (int row = 0; row < spec_h; row++) {
                 float t = (spec_h > 1) ? ((float)row / (float)(spec_h - 1)) : 1.0f;
@@ -1115,6 +1118,19 @@ static void rebuild_spectrum_luts(SRRenderer *renderer, int num_bars) {
                 float a = (190.0f + (248.0f - 190.0f) * t) * alpha_scale;
                 uint32_t ua = (uint32_t)clamp_u8(a);
                 renderer->bar_grad_lut[row] = (c & 0x00FFFFFFu) | (ua << 24);
+            }
+        }
+
+        renderer->bar_row_shade = malloc((size_t)spec_h * sizeof(SRBarRowShade));
+        if (renderer->bar_row_shade) {
+            for (int row = 0; row < spec_h; row++) {
+                float t = (spec_h > 1) ? ((float)row / (float)(spec_h - 1)) : 1.0f;
+                float mul_f = (t < 0.72f) ? (0.72f + 0.28f * (t / 0.72f)) : 1.0f;
+                float lift_f = (t > 0.72f) ? (0.24f * (t - 0.72f) / 0.28f) : 0.0f;
+                float a = (190.0f + (248.0f - 190.0f) * t) * alpha_scale;
+                renderer->bar_row_shade[row].mul = (uint16_t)(mul_f * 256.0f + 0.5f);
+                renderer->bar_row_shade[row].lift = (uint16_t)(lift_f * 256.0f + 0.5f);
+                renderer->bar_row_shade[row].alpha = clamp_u8(a);
             }
         }
     }
@@ -1468,10 +1484,12 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
             renderer->hud_hp_bar_w = hp_bar_w;
             renderer->hud_hp_text_x = hp_text_x;
 
+            static const int slot_elem[4] = { 0, 1, 3, 4 };
             for (int s = 0; s < 4; s++) {
                 int sx = bl_x + s * slot_w;
                 renderer->hud_tick_x[s] = sx;
-                fill_rect_blend(&base, sx, tick_y, 2, 10, 0x1FFFFFFFu, false);
+                uint32_t idle_tick_c = (renderer->elem_colors[slot_elem[s]] & 0x00FFFFFFu) | 0x66000000u;
+                fill_rect_blend(&base, sx, tick_y, 2, 10, idle_tick_c, false);
 
                 draw_hud_str(&base, renderer, sx + 8, hud_y,
                              labels[s], renderer->colors.text, 0.68f);
@@ -1550,6 +1568,10 @@ SRRenderer *sr_renderer_create(int width, int height,
     /* Copy configuration */
     renderer->layout = *layout;
     renderer->colors = *colors;
+    sr_color_select_element_colors(renderer->colors.background,
+                                   renderer->colors.spectrum,
+                                   renderer->elem_colors,
+                                   &renderer->muted_bar_color);
     renderer->dynamic_colors_enabled = enable_dynamic_colors;
     renderer->default_colors = *colors;
     renderer->video_fps = 30;
@@ -1647,6 +1669,7 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     }
 
     free(renderer->bar_grad_lut);
+    free(renderer->bar_row_shade);
     free(renderer->bar_percussive_copy);
 
     free(renderer);
@@ -1785,6 +1808,11 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
         renderer->colors = renderer->default_colors;
     }
 
+    sr_color_select_element_colors(renderer->colors.background,
+                                   renderer->colors.spectrum,
+                                   renderer->elem_colors,
+                                   &renderer->muted_bar_color);
+
     SR_LOG_DEBUG("Set track: %s - %s (cover: %s, %dx%d)",
                  info->artist, info->title,
                  renderer->cover_resized ? "yes" : "no",
@@ -1868,6 +1896,42 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         int peak_b = color_b(renderer->colors.spectrum_peak);
         int peak_a = fullscreen ? 110 : 245;
 
+        bool use_focal = (!fullscreen && renderer->has_elements && renderer->bar_row_shade != NULL);
+        float focal_strength[5] = { 0 };
+        float focal_inv_2sigma2[5] = { 0 };
+        float focal_anchor[5] = { 0 };
+        float elem_r[5] = { 0 }, elem_g[5] = { 0 }, elem_b[5] = { 0 };
+        float base_r = 0.0f, base_g = 0.0f, base_b = 0.0f;
+
+        if (use_focal) {
+            static const float base_sigma[5] = { 3.4f, 4.4f, 6.2f, 4.4f, 4.8f };
+            const SRSpectrumElements *el_f = &renderer->elements;
+            float levels_f[5] = { el_f->kick, el_f->bass, el_f->chords, el_f->snare, el_f->hats };
+            float boosts_f[5] = {
+                el_f->kick_boost_db, el_f->bass_boost_db, el_f->chords_boost_db,
+                el_f->snare_boost_db, el_f->hats_boost_db
+            };
+            float bar_scale = (float)num_bars / 64.0f;
+            base_r = (float)color_r(renderer->muted_bar_color);
+            base_g = (float)color_g(renderer->muted_bar_color);
+            base_b = (float)color_b(renderer->muted_bar_color);
+
+            for (int e = 0; e < 5; e++) {
+                float boost_norm = clampf((boosts_f[e] - 0.25f) / 3.25f, 0.0f, 1.0f);
+                float raw_s = 0.55f * clampf(levels_f[e], 0.0f, 1.0f) + 0.45f * boost_norm;
+                float s_lin = clampf((raw_s - 0.08f) / 0.62f, 0.0f, 1.0f);
+                float st = (s_lin > 0.0f) ? powf(s_lin, 0.80f) : 0.0f;
+                float sigma = base_sigma[e] * bar_scale * (0.85f + 0.30f * st);
+                if (sigma < 0.5f) sigma = 0.5f;
+                focal_strength[e] = st;
+                focal_inv_2sigma2[e] = 0.5f / (sigma * sigma);
+                focal_anchor[e] = el_f->elem_bar[e];
+                elem_r[e] = (float)color_r(renderer->elem_colors[e]);
+                elem_g[e] = (float)color_g(renderer->elem_colors[e]);
+                elem_b[e] = (float)color_b(renderer->elem_colors[e]);
+            }
+        }
+
         for (int i = 0; i < num_bars; i++) {
             float val = clampf(bars[i], 0.0f, 1.0f);
             int bx = origin_x + i * (bar_w + gap);
@@ -1884,12 +1948,50 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
             int top_y = baseline_y - bar_h;
             int top_edge_rows = (!is_resting) ? (bar_h < 2 ? bar_h : 2) : 0;
 
+            int bar_r = 0, bar_g = 0, bar_b = 0;
+            float focus = 0.0f;
+            int focus_q8 = 0;
+            int bar_alpha_q8 = 256;
+
+            if (use_focal) {
+                float one_minus = 1.0f;
+                float w_sum = 0.0f;
+                float sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+                for (int e = 0; e < 5; e++) {
+                    if (focal_strength[e] <= 0.0f) continue;
+                    float d = (float)i - focal_anchor[e];
+                    float w = focal_strength[e] * expf(-d * d * focal_inv_2sigma2[e]);
+                    one_minus *= (1.0f - w);
+                    float w2 = w * w;
+                    w_sum += w2;
+                    sum_r += w2 * elem_r[e];
+                    sum_g += w2 * elem_g[e];
+                    sum_b += w2 * elem_b[e];
+                }
+                focus = clampf(1.0f - one_minus, 0.0f, 1.0f);
+                float fr = (w_sum > 1e-6f) ? (sum_r / w_sum) : base_r;
+                float fg = (w_sum > 1e-6f) ? (sum_g / w_sum) : base_g;
+                float fb_c = (w_sum > 1e-6f) ? (sum_b / w_sum) : base_b;
+                bar_r = clampi((int)(base_r + (fr - base_r) * focus + 0.5f), 0, 255);
+                bar_g = clampi((int)(base_g + (fg - base_g) * focus + 0.5f), 0, 255);
+                bar_b = clampi((int)(base_b + (fb_c - base_b) * focus + 0.5f), 0, 255);
+                focus_q8 = (int)(focus * 256.0f + 0.5f);
+                bar_alpha_q8 = (int)((0.66f + 0.34f * focus) * 256.0f + 0.5f);
+            }
+
             /* Crisp 2px precision top edge inside active bar (flashes brighter on percussive hits) */
             if (top_edge_rows > 0) {
                 int tr = peak_r;
                 int tg = peak_g;
                 int tb = peak_b;
                 int ta = peak_a;
+                if (use_focal) {
+                    float top_lift = 0.18f + 0.36f * focus;
+                    tr = clampi((int)((float)bar_r + (255.0f - (float)bar_r) * top_lift + 0.5f), 0, 255);
+                    tg = clampi((int)((float)bar_g + (255.0f - (float)bar_g) * top_lift + 0.5f), 0, 255);
+                    tb = clampi((int)((float)bar_b + (255.0f - (float)bar_b) * top_lift + 0.5f), 0, 255);
+                    ta = clampi((int)(165.0f + 90.0f * focus + 0.5f), 0, 255);
+                }
                 if (renderer->bar_perc_count == num_bars) {
                     float perc = clampf(renderer->bar_percussive_copy[i], 0.0f, 1.0f);
                     if (perc > 0.50f) {
@@ -1922,12 +2024,26 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 int py = top_y + ry;
                 if (py < 0 || py >= fb->height) continue;
                 int lut_idx = clampi(bar_h - 1 - ry, 0, spec_h - 1);
-                uint32_t c = renderer->bar_grad_lut[lut_idx];
-                int a = is_resting ? (color_a(c) * 25) / 100 : (int)color_a(c);
+                int a, cr, cg, cb;
+                if (use_focal) {
+                    SRBarRowShade sh = renderer->bar_row_shade[lut_idx];
+                    int lift_q8 = ((int)sh.lift * focus_q8) >> 8;
+                    cr = (bar_r * (int)sh.mul) >> 8;
+                    cg = (bar_g * (int)sh.mul) >> 8;
+                    cb = (bar_b * (int)sh.mul) >> 8;
+                    cr += ((255 - cr) * lift_q8) >> 8;
+                    cg += ((255 - cg) * lift_q8) >> 8;
+                    cb += ((255 - cb) * lift_q8) >> 8;
+                    a = ((int)sh.alpha * bar_alpha_q8) >> 8;
+                    if (is_resting) a = (a * 25) / 100;
+                } else {
+                    uint32_t c = renderer->bar_grad_lut[lut_idx];
+                    a = is_resting ? (color_a(c) * 25) / 100 : (int)color_a(c);
+                    cr = color_r(c);
+                    cg = color_g(c);
+                    cb = color_b(c);
+                }
                 if (a == 0) continue;
-                int cr = color_r(c);
-                int cg = color_g(c);
-                int cb = color_b(c);
                 int inv = 255 - a;
                 int sr = cr * a + 127;
                 int sg = cg * a + 127;
@@ -2080,7 +2196,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
             int seg_x = origin_x + b0 * (bar_w + gap);
             int seg_w = (b1 - b0 + 1) * bar_w + (b1 - b0) * gap;
             float a_f = clampf((boosts[e] - 0.5f) / 3.0f, 0.25f, 0.90f);
-            uint32_t seg_c = (renderer->colors.spectrum_peak & 0x00FFFFFFu) |
+            uint32_t seg_c = (renderer->elem_colors[e] & 0x00FFFFFFu) |
                              ((uint32_t)clamp_u8(a_f * 255.0f) << 24);
             fill_rect_blend(fb, seg_x, baseline_y, seg_w, 2, seg_c, false);
         }
@@ -2095,7 +2211,6 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         /* 3. Unobtrusive 3x3 anchor pips on live peak bar tips (KICK, CHORDS, SNARE, HATS) */
         {
             static const int pip_elems[4] = { 0, 2, 3, 4 };
-            uint32_t peak_rgb = renderer->colors.spectrum_peak & 0x00FFFFFFu;
             for (int c = 0; c < 4; c++) {
                 int e = pip_elems[c];
                 float boost = boosts[e];
@@ -2109,7 +2224,8 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 int anchor_y = baseline_y - bar_h;
 
                 float fade = clampf((boost - 0.65f) / 1.00f, 0.55f, 1.0f);
-                uint32_t pip_c = peak_rgb | ((uint32_t)clamp_u8(0.95f * fade * 255.0f) << 24);
+                uint32_t pip_rgb = lerp_argb(renderer->elem_colors[e], 0xFFFFFFFFu, 0.45f) & 0x00FFFFFFu;
+                uint32_t pip_c = pip_rgb | ((uint32_t)clamp_u8(0.95f * fade * 255.0f) << 24);
                 fill_rect_blend(fb, anchor_x - 1, anchor_y - 1, 3, 3, pip_c, false);
             }
         }
@@ -2127,18 +2243,20 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         int tick_y = renderer->hud_meter_y - 3;
 
         for (int s = 0; s < 4; s++) {
+            int e = slot_elem[s];
+            uint32_t elem_c = renderer->elem_colors[e];
             float lvl = clampf(levels[s], 0.0f, 1.0f);
             float db = boosts[s];
 
             if (db > 0.6f) {
                 uint8_t ta = clamp_u8((0.40f + 0.60f * lvl) * 255.0f);
-                uint32_t tick_c = (renderer->colors.spectrum_peak & 0x00FFFFFFu) | ((uint32_t)ta << 24);
+                uint32_t tick_c = (elem_c & 0x00FFFFFFu) | ((uint32_t)ta << 24);
                 fill_rect_blend(fb, renderer->hud_tick_x[s], tick_y, 2, 10, tick_c, false);
             }
 
             if (renderer->hud_show_freq) {
                 char freq_str[20];
-                float hz = el->elem_freq_hz[slot_elem[s]];
+                float hz = el->elem_freq_hz[e];
                 if (s == 1) {
                     int midi = midi_from_hz(hz);
                     if (midi >= 12) {
@@ -2156,10 +2274,11 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
 
             int fill_w = (int)(lvl * (float)renderer->hud_meter_w + 0.5f);
             if (fill_w > 0) {
+                uint32_t elem_hi = lerp_argb(elem_c, 0xFFFFFFFFu, 0.30f);
                 fill_rect_gradient_h(fb, renderer->hud_meter_x[s], renderer->hud_meter_y,
                                      fill_w, renderer->hud_meter_h, renderer->hud_meter_w,
-                                     renderer->colors.spectrum,
-                                     renderer->colors.spectrum_peak);
+                                     elem_c,
+                                     elem_hi);
             }
 
             char db_str[16];

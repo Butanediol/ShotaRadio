@@ -411,6 +411,85 @@ void sr_color_select_theme(const SRColorPalette *palette, uint32_t *out_backgrou
     sr_color_select_full_theme(palette, out_background, out_spectrum, &unused_peak, out_text);
 }
 
+static float wrap_hue_deg(float h) {
+    h = fmodf(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    return h;
+}
+
+void sr_color_select_element_colors(uint32_t background,
+                                    uint32_t spectrum,
+                                    uint32_t out_elem_colors[5],
+                                    uint32_t *out_muted_bar) {
+    if (!out_elem_colors || !out_muted_bar) return;
+
+    ColorHSV base = rgb_to_hsv(argb_to_rgb(spectrum));
+    bool is_mono = (base.s < 0.16f);
+
+    /* Muted architectural slate for faded-out non-focal bars */
+    ColorHSV muted;
+    muted.h = base.h;
+    muted.s = is_mono ? 0.04f : clampf_local(base.s * 0.22f, 0.08f, 0.20f);
+    muted.v = 0.36f;
+    uint32_t muted_argb = rgb_to_argb(hsv_to_rgb(muted));
+    for (int step = 0; step < 6; step++) {
+        if (sr_color_contrast_ratio(muted_argb, background) >= 1.85f) break;
+        muted.v = fminf(0.50f, muted.v + 0.025f);
+        muted_argb = rgb_to_argb(hsv_to_rgb(muted));
+    }
+    *out_muted_bar = muted_argb;
+
+    ColorHSV elem_hsv[5];
+    if (is_mono) {
+        static const ColorHSV mono_palette[5] = {
+            { 32.0f,  0.22f, 0.96f }, /* KICK */
+            { 215.0f, 0.14f, 0.84f }, /* BASS */
+            { 205.0f, 0.08f, 0.90f }, /* CHORDS */
+            { 195.0f, 0.26f, 0.97f }, /* SNARE */
+            { 45.0f,  0.10f, 0.98f }  /* HATS */
+        };
+        for (int e = 0; e < 5; e++) {
+            elem_hsv[e] = mono_palette[e];
+        }
+    } else {
+        /* Split-complementary editorial palette anchored to base hue */
+        elem_hsv[0].h = wrap_hue_deg(base.h - 32.0f);
+        elem_hsv[0].s = clampf_local(base.s * 1.08f, 0.68f, 0.90f);
+        elem_hsv[0].v = 0.95f; /* KICK */
+
+        elem_hsv[1].h = wrap_hue_deg(base.h);
+        elem_hsv[1].s = clampf_local(base.s * 0.98f, 0.56f, 0.84f);
+        elem_hsv[1].v = 0.86f; /* BASS */
+
+        elem_hsv[2].h = wrap_hue_deg(base.h + 30.0f);
+        elem_hsv[2].s = clampf_local(base.s * 0.88f, 0.50f, 0.78f);
+        elem_hsv[2].v = 0.91f; /* CHORDS */
+
+        elem_hsv[3].h = wrap_hue_deg(base.h + 152.0f);
+        elem_hsv[3].s = clampf_local(base.s * 0.92f, 0.58f, 0.82f);
+        elem_hsv[3].v = 0.96f; /* SNARE */
+
+        elem_hsv[4].h = wrap_hue_deg(base.h + 195.0f);
+        elem_hsv[4].s = clampf_local(base.s * 0.62f, 0.38f, 0.58f);
+        elem_hsv[4].v = 0.98f; /* HATS */
+    }
+
+    for (int e = 0; e < 5; e++) {
+        uint32_t c = rgb_to_argb(hsv_to_rgb(elem_hsv[e]));
+        if (!is_mono) {
+            for (int step = 0; step < 10; step++) {
+                if (sr_color_contrast_ratio(c, background) >= 4.5f) break;
+                elem_hsv[e].v = fminf(0.98f, elem_hsv[e].v + 0.04f);
+                if (elem_hsv[e].s > 0.42f) {
+                    elem_hsv[e].s = fmaxf(0.42f, elem_hsv[e].s - 0.04f);
+                }
+                c = rgb_to_argb(hsv_to_rgb(elem_hsv[e]));
+            }
+        }
+        out_elem_colors[e] = c;
+    }
+}
+
 /* Adjust color brightness */
 uint32_t sr_color_adjust_brightness(uint32_t color, float factor) {
     ColorRGB rgb = argb_to_rgb(color);
