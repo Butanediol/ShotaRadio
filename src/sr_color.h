@@ -31,6 +31,23 @@ SRColorPalette sr_color_extract_palette(
 );
 
 /**
+ * Select theme colors from palette for background, spectrum, peak, and text.
+ *
+ * @param palette Color palette to select from
+ * @param out_background Output background color (ARGB)
+ * @param out_spectrum Output spectrum bar color (ARGB)
+ * @param out_spectrum_peak Output spectrum peak highlight color (ARGB)
+ * @param out_text Output text color (ARGB)
+ */
+void sr_color_select_full_theme(
+    const SRColorPalette *palette,
+    uint32_t *out_background,
+    uint32_t *out_spectrum,
+    uint32_t *out_spectrum_peak,
+    uint32_t *out_text
+);
+
+/**
  * Select theme colors from palette for background, spectrum, and text.
  *
  * @param palette Color palette to select from

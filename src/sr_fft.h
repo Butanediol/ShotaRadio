@@ -24,14 +24,16 @@ typedef struct SRSpectrum {
     int history_filled;
 
     /* Spectrum data */
-    float *magnitude;          /* Raw magnitude per bin */
-    float *smoothed;           /* Temporally smoothed magnitude */
+    float *magnitude;          /* Linear magnitude per bin (Hann-compensated) */
+    float *bar_smoothed;       /* Temporally smoothed bar levels (0.0 - 1.0) */
+    float *bar_temp;           /* Scratch buffer for spatial smoothing */
     float *bars;               /* Final bar heights (0.0 - 1.0) */
     int num_bars;
 
     /* Frequency mapping */
-    int *bar_bin_start;        /* Start bin for each bar */
-    int *bar_bin_end;          /* End bin for each bar */
+    float *bar_bin_lo;         /* Fractional start bin for each bar */
+    float *bar_bin_hi;         /* Fractional end bin for each bar */
+    float *bar_tilt_db;        /* Perceptual pink-noise tilt compensation (dB) */
 
     /* Parameters */
     float smoothing;           /* Temporal smoothing factor (0.0 - 1.0) */

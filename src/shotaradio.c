@@ -55,34 +55,33 @@ struct SRRadio {
 SRLayout sr_layout_default(int width, int height) {
     SRLayout layout = {0};
 
-    /* Cover art: top-right corner, 1/4 of screen height, aspect ratio preserved */
-    int cover_height = height / 4;
-    int margin = height / 20;  /* Margin from screen edges */
-    layout.cover_max_width = width / 2;       /* Max width to leave room for text on left */
-    layout.cover_max_height = cover_height;
-    layout.cover_x = width - margin - cover_height / 2;  /* Right side, assuming square-ish cover */
-    layout.cover_y = margin + cover_height / 2;          /* Top area with margin */
-    layout.cover_size = cover_height;                    /* Legacy field */
+    /* Editorial split layout proportional to frame size */
+    int margin_x = (int)(width * 0.075f);
+    int cover_h = (int)(height * 0.35f);
+    layout.cover_max_width = (int)(height * 0.42f);
+    layout.cover_max_height = cover_h;
+    layout.cover_x = margin_x + cover_h / 2;
+    layout.cover_y = (int)(height * 0.32f);
+    layout.cover_size = cover_h;
 
-    /* Title/Artist: positioned to the left of cover (computed dynamically in renderer) */
-    /* These values are fallback positions if cover is not available */
+    /* Title/Artist: positioned beside cover (or centered when no cover) */
     layout.title_x = width / 2;
-    layout.title_y = margin + cover_height / 3;
-    layout.title_font_size = height / 25.0f;
+    layout.title_y = (int)(height * 0.25f);
+    layout.title_font_size = height * 0.062f;
 
     layout.artist_x = width / 2;
-    layout.artist_y = margin + cover_height * 2 / 3;
-    layout.artist_font_size = height / 35.0f;
+    layout.artist_y = (int)(height * 0.34f);
+    layout.artist_font_size = height * 0.032f;
 
-    /* Spectrum: full-screen background */
-    layout.spectrum_x = 0;
-    layout.spectrum_y = 0;
-    layout.spectrum_width = width;
-    layout.spectrum_height = height;
-    layout.spectrum_fullscreen = true;
+    /* Spectrum: framed horizontal stage with crisp baseline */
+    layout.spectrum_x = margin_x;
+    layout.spectrum_y = (int)(height * 0.545f);
+    layout.spectrum_width = width - 2 * margin_x;
+    layout.spectrum_height = (int)(height * 0.365f);
+    layout.spectrum_fullscreen = false;
 
-    /* Progress bar: thin bar at top of screen */
-    layout.progress_bar_height = 8;
+    /* Progress bar: sleek hairline under track metadata */
+    layout.progress_bar_height = (height >= 900) ? 4 : 3;
     layout.progress_bar_enabled = true;
 
     return layout;
@@ -91,10 +90,10 @@ SRLayout sr_layout_default(int width, int height) {
 SRColors sr_colors_default(void) {
     SRColors colors = {0};
 
-    colors.background = 0xFF1a1a2e;    /* Dark blue-ish */
-    colors.text = 0xFFe0e0e0;          /* Light gray */
-    colors.spectrum = 0xFF4a9eff;       /* Blue */
-    colors.spectrum_peak = 0xFFff6b6b;  /* Red-ish */
+    colors.background = 0xFF10131C;    /* Deep obsidian-indigo */
+    colors.text = 0xFFF5F7FA;          /* Porcelain off-white */
+    colors.spectrum = 0xFF5B9CF6;      /* Luminous azure */
+    colors.spectrum_peak = 0xFFB8D8FF; /* Ice highlight */
 
     return colors;
 }
@@ -185,6 +184,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
         sr_radio_destroy(radio);
         return NULL;
     }
+    sr_renderer_set_fps(radio->renderer, config->video_fps);
 
     /* Create muxer */
     radio->muxer = sr_muxer_create(

@@ -161,6 +161,32 @@ static ColorRGB* downsample_image(const uint8_t *rgba_data, int width, int heigh
     return samples;
 }
 
+/* Deterministic xorshift32 PRNG */
+static uint32_t xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static uint32_t seed_from_samples(const ColorRGB *samples, int num_samples, int width, int height) {
+    uint32_t h = 2166136261u;
+    h = (h ^ (uint32_t)width) * 16777619u;
+    h = (h ^ (uint32_t)height) * 16777619u;
+    int step = num_samples / 64;
+    if (step < 1) step = 1;
+    for (int i = 0; i < num_samples; i += step) {
+        uint32_t r = (uint32_t)(samples[i].r * 255.0f + 0.5f) & 0xFFu;
+        uint32_t g = (uint32_t)(samples[i].g * 255.0f + 0.5f) & 0xFFu;
+        uint32_t b = (uint32_t)(samples[i].b * 255.0f + 0.5f) & 0xFFu;
+        uint32_t packed = (r << 16) | (g << 8) | b;
+        h = (h ^ packed) * 16777619u;
+    }
+    return h ? h : 0x9E3779B9u;
+}
+
 /* K-means clustering to extract dominant colors */
 SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int height,
                                          int num_colors) {
@@ -192,8 +218,10 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
         return palette;
     }
 
-    /* First centroid: random sample */
-    centroids[0] = samples[rand() % num_samples];
+    uint32_t rng = seed_from_samples(samples, num_samples, width, height);
+
+    /* First centroid: deterministic pseudo-random sample */
+    centroids[0] = samples[xorshift32(&rng) % (uint32_t)num_samples];
 
     /* Remaining centroids: k-means++ initialization */
     for (int k = 1; k < num_colors; k++) {
@@ -208,15 +236,18 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
             total_distance += min_dist;
         }
 
-        /* Select next centroid with probability proportional to distance */
-        float r = ((float)rand() / (float)RAND_MAX) * total_distance;
-        float cumsum = 0.0f;
-        int selected = 0;
-        for (int i = 0; i < num_samples; i++) {
-            cumsum += distances[i];
-            if (cumsum >= r) {
-                selected = i;
-                break;
+        int selected = (k * num_samples) / num_colors;
+        if (total_distance > 0.0f) {
+            float u = (float)(xorshift32(&rng) & 0x00FFFFFFu) / (float)0x01000000u;
+            float r = u * total_distance;
+            float cumsum = 0.0f;
+            selected = num_samples - 1;
+            for (int i = 0; i < num_samples; i++) {
+                cumsum += distances[i];
+                if (cumsum >= r) {
+                    selected = i;
+                    break;
+                }
             }
         }
 
@@ -268,58 +299,116 @@ SRColorPalette sr_color_extract_palette(const uint8_t *rgba_data, int width, int
     return palette;
 }
 
-/* Select theme colors from palette */
-void sr_color_select_theme(const SRColorPalette *palette, uint32_t *out_background,
-                            uint32_t *out_spectrum, uint32_t *out_text) {
-    if (!palette || palette->count == 0 || !out_background || !out_spectrum || !out_text) {
+static float clampf_local(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* Select cohesive high-contrast theme colors from palette */
+void sr_color_select_full_theme(const SRColorPalette *palette,
+                                uint32_t *out_background,
+                                uint32_t *out_spectrum,
+                                uint32_t *out_spectrum_peak,
+                                uint32_t *out_text) {
+    if (!palette || palette->count == 0 ||
+        !out_background || !out_spectrum || !out_spectrum_peak || !out_text) {
         return;
     }
 
-    /* Find darkest color for background */
-    int darkest_idx = 0;
-    float min_luminance = 1.0f;
+    /* Check if cover art is near-monochrome */
+    float max_sat = 0.0f;
     for (int i = 0; i < palette->count; i++) {
-        ColorRGB rgb = argb_to_rgb(palette->colors[i]);
-        float lum = calculate_luminance(rgb);
-        if (lum < min_luminance) {
-            min_luminance = lum;
-            darkest_idx = i;
+        if (palette->weights[i] <= 0.02f) continue;
+        ColorHSV hsv = rgb_to_hsv(argb_to_rgb(palette->colors[i]));
+        if (hsv.s > max_sat) {
+            max_sat = hsv.s;
+        }
+    }
+    bool is_monochrome = (max_sat < 0.12f);
+
+    /* Background: favor chromatic dark/midtone dominant cluster over pure black/white */
+    int bg_idx = 0;
+    float best_bg_score = -1.0f;
+    for (int i = 0; i < palette->count; i++) {
+        ColorHSV hsv = rgb_to_hsv(argb_to_rgb(palette->colors[i]));
+        float darkness_pref = 1.0f - fabsf(hsv.v - 0.30f);
+        if (darkness_pref < 0.15f) darkness_pref = 0.15f;
+        float chroma_pref = is_monochrome ? 1.0f : (0.25f + 0.75f * hsv.s);
+        float weight_pref = powf(palette->weights[i] + 0.04f, 0.45f);
+        float score = darkness_pref * chroma_pref * weight_pref;
+        if (score > best_bg_score) {
+            best_bg_score = score;
+            bg_idx = i;
         }
     }
 
-    /* Background: darken and desaturate */
-    ColorRGB bg_rgb = argb_to_rgb(palette->colors[darkest_idx]);
-    if (calculate_luminance(bg_rgb) > 0.3f) {
-        *out_background = sr_color_adjust_brightness(palette->colors[darkest_idx], 0.5f);
+    ColorHSV bg_hsv = rgb_to_hsv(argb_to_rgb(palette->colors[bg_idx]));
+    if (is_monochrome) {
+        bg_hsv.h = 220.0f;
+        bg_hsv.s = 0.05f;
+        bg_hsv.v = 0.085f;
     } else {
-        *out_background = palette->colors[darkest_idx];
+        bg_hsv.s = clampf_local(bg_hsv.s, 0.24f, 0.52f);
+        bg_hsv.v = clampf_local(bg_hsv.v, 0.06f, 0.12f);
     }
-    *out_background = sr_color_adjust_saturation(*out_background, 0.85f);
+    *out_background = rgb_to_argb(hsv_to_rgb(bg_hsv));
 
-    /* Find most vibrant color for spectrum */
-    int vibrant_idx = 0;
-    float max_vibrancy = 0.0f;
-    for (int i = 0; i < palette->count; i++) {
-        ColorRGB rgb = argb_to_rgb(palette->colors[i]);
-        ColorHSV hsv = rgb_to_hsv(rgb);
-        float vibrancy = hsv.s * hsv.v;
-        if (vibrancy > max_vibrancy) {
-            max_vibrancy = vibrancy;
-            vibrant_idx = i;
+    /* Primary spectrum accent */
+    ColorHSV spec_hsv;
+    if (is_monochrome) {
+        spec_hsv.h = 220.0f;
+        spec_hsv.s = 0.12f;
+        spec_hsv.v = 0.82f;
+    } else {
+        int vibrant_idx = 0;
+        float best_score = -1.0f;
+        for (int i = 0; i < palette->count; i++) {
+            ColorHSV hsv = rgb_to_hsv(argb_to_rgb(palette->colors[i]));
+            float score = (0.35f + 0.65f * powf(hsv.s, 0.8f)) *
+                          (0.30f + 0.70f * hsv.v) *
+                          powf(palette->weights[i] + 0.03f, 0.35f);
+            if (score > best_score) {
+                best_score = score;
+                vibrant_idx = i;
+            }
         }
+        spec_hsv = rgb_to_hsv(argb_to_rgb(palette->colors[vibrant_idx]));
+        spec_hsv.s = clampf_local(spec_hsv.s, 0.50f, 0.86f);
+        spec_hsv.v = clampf_local(spec_hsv.v, 0.74f, 0.94f);
     }
 
-    /* Spectrum: boost saturation */
-    *out_spectrum = sr_color_adjust_saturation(palette->colors[vibrant_idx], 1.2f);
+    *out_spectrum = rgb_to_argb(hsv_to_rgb(spec_hsv));
 
-    /* Ensure contrast between spectrum and background */
-    float contrast = sr_color_contrast_ratio(*out_spectrum, *out_background);
-    if (contrast < 3.0f) {
-        *out_spectrum = sr_color_adjust_brightness(*out_spectrum, 1.5f);
+    /* Ensure readable WCAG contrast (>= 4.5) between spectrum and background */
+    for (int step = 0; step < 10; step++) {
+        if (sr_color_contrast_ratio(*out_spectrum, *out_background) >= 4.5f) {
+            break;
+        }
+        spec_hsv.v = fminf(0.98f, spec_hsv.v + 0.04f);
+        if (spec_hsv.s > 0.45f) {
+            spec_hsv.s = fmaxf(0.45f, spec_hsv.s - 0.04f);
+        }
+        *out_spectrum = rgb_to_argb(hsv_to_rgb(spec_hsv));
     }
 
-    /* Text: white with good contrast */
-    *out_text = 0xFFFFFFFF;
+    /* Spectrum peak accent: warm/bright incandescent highlight tip */
+    ColorHSV peak_hsv = spec_hsv;
+    peak_hsv.h = fmodf(peak_hsv.h + 14.0f, 360.0f);
+    peak_hsv.s *= 0.58f;
+    peak_hsv.v = 0.98f;
+    *out_spectrum_peak = rgb_to_argb(hsv_to_rgb(peak_hsv));
+
+    /* Text: harmonized porcelain off-white */
+    ColorHSV text_hsv = { bg_hsv.h, 0.04f, 0.97f };
+    *out_text = rgb_to_argb(hsv_to_rgb(text_hsv));
+}
+
+/* Select theme colors from palette */
+void sr_color_select_theme(const SRColorPalette *palette, uint32_t *out_background,
+                            uint32_t *out_spectrum, uint32_t *out_text) {
+    uint32_t unused_peak = 0;
+    sr_color_select_full_theme(palette, out_background, out_spectrum, &unused_peak, out_text);
 }
 
 /* Adjust color brightness */

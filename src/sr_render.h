@@ -39,16 +39,37 @@ typedef struct SRRenderer {
     SRColors colors;
     bool dynamic_colors_enabled;
     SRColors default_colors;      /* Fallback when no cover or disabled */
+    int video_fps;
 
     /* Font data */
     uint8_t *font_data;
     void *font_info;      /* stbtt_fontinfo* */
     float font_scale_title;
     float font_scale_artist;
+    float font_scale_album;
+    float font_scale_time;
+
+    /* Pre-rendered tabular time glyph atlas ('0'-'9', ':') */
+    uint8_t *time_glyphs[11];
+    int time_glyph_w[11];
+    int time_glyph_h[11];
+    int time_glyph_xoff[11];
+    int time_glyph_yoff[11];
+    int time_digit_advance;
+    int time_colon_advance;
+    int time_ascent;
+
+    /* Current track raw metadata (for width-aware wrapping in cache build) */
+    char track_title[256];
+    char track_artist[256];
+    char track_album[256];
 
     /* Current track visuals (pre-rendered) */
     uint8_t *cover_resized;
     int cover_size;
+    uint8_t *ambient_small;
+    int ambient_w;
+    int ambient_h;
 
     /* Actual cover dimensions after aspect ratio preservation */
     int cover_actual_width;
@@ -56,14 +77,23 @@ typedef struct SRRenderer {
     int cover_actual_x;
     int cover_actual_y;
 
-    /* Pre-rendered text bitmaps */
-    uint8_t *title_bitmap;
-    int title_width;
-    int title_height;
+    /* Cached progress bar geometry */
+    int prog_x;
+    int prog_y;
+    int prog_w;
+    int prog_h;
+    int time_y;
+    bool prog_visible;
+    int64_t cached_duration_ms;
 
-    uint8_t *artist_bitmap;
-    int artist_width;
-    int artist_height;
+    /* Cached visualizer geometry & LUTs */
+    int cached_num_bars;
+    int spec_origin_x;
+    int spec_total_w;
+    int spec_baseline_y;
+    int spec_bar_w;
+    int spec_bar_gap;
+    uint32_t *bar_grad_lut;
 
     /* Progress bar state */
     int64_t current_position_ms;
@@ -93,6 +123,14 @@ SRRenderer *sr_renderer_create(int width, int height,
  * @param renderer Renderer to destroy (safe to pass NULL)
  */
 void sr_renderer_destroy(SRRenderer *renderer);
+
+/**
+ * Set target video FPS for peak-hold physics.
+ *
+ * @param renderer Renderer instance
+ * @param fps Video frames per second
+ */
+void sr_renderer_set_fps(SRRenderer *renderer, int fps);
 
 /**
  * Set track visuals (cover art and text).
