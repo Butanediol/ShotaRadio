@@ -54,7 +54,7 @@ void sr_log(SRLogLevel level, const char *fmt, ...) {
         "DEBUG", "INFO", "WARN", "ERROR"
     };
 
-    FILE *out = (level >= SR_LOG_WARN) ? stderr : stdout;
+    FILE *out = stderr;
 
     fprintf(out, "[shotaradio] %s: ", level_names[level]);
 

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #else
 #include <unistd.h>
@@ -86,6 +87,14 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->audio_channels = audio_channels;
     muxer->output_fd = output_fd;
     muxer->realtime = realtime;
+
+#ifdef _WIN32
+    if (_setmode(output_fd, _O_BINARY) == -1) {
+        sr_set_error("Failed to set output descriptor to binary mode");
+        free(muxer);
+        return NULL;
+    }
+#endif
 
     /* Allocate custom I/O buffer (larger for non-realtime throughput) */
     size_t io_buffer_size = realtime ? 32768 : (1024 * 1024);

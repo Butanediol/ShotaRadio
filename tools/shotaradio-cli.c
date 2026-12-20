@@ -33,7 +33,9 @@
 #include <signal.h>
 #include <getopt.h>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #define access _access
 #define isatty _isatty
 #ifndef STDOUT_FILENO
@@ -96,8 +98,19 @@ static void print_usage(const char *progname) {
 }
 
 static void print_version(void) {
-    printf("shotaradio-cli version %s\n", sr_version());
+    fprintf(stderr, "shotaradio-cli version %s\n", sr_version());
 }
+
+#ifdef _WIN32
+static int configure_windows_output(void) {
+    SetConsoleOutputCP(CP_UTF8);
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+        fprintf(stderr, "Error: Failed to set stdout to binary mode\n");
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 static void on_track_change(void *user_data, const SRTrackInfo *info) {
     (void)user_data;
@@ -105,6 +118,12 @@ static void on_track_change(void *user_data, const SRTrackInfo *info) {
 }
 
 int main(int argc, char *argv[]) {
+#ifdef _WIN32
+    if (configure_windows_output() != 0) {
+        return 1;
+    }
+#endif
+
     enum { OPT_HELP = 1000 };
 
     /* Parse options */
