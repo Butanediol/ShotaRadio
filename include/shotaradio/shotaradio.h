@@ -37,6 +37,8 @@ extern "C" {
 #if defined(_WIN32) || defined(__CYGWIN__)
     #ifdef SHOTARADIO_BUILDING
         #define SR_API __declspec(dllexport)
+    #elif defined(SHOTARADIO_STATIC)
+        #define SR_API
     #else
         #define SR_API __declspec(dllimport)
     #endif

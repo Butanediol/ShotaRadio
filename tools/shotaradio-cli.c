@@ -32,7 +32,19 @@
 #include <string.h>
 #include <signal.h>
 #include <getopt.h>
+#ifdef _WIN32
+#include <io.h>
+#define access _access
+#define isatty _isatty
+#ifndef STDOUT_FILENO
+#define STDOUT_FILENO _fileno(stdout)
+#endif
+#ifndef R_OK
+#define R_OK 4
+#endif
+#else
 #include <unistd.h>
+#endif
 #include <libavutil/log.h>
 
 /* Global radio instance for signal handler */
@@ -248,7 +260,9 @@ int main(int argc, char *argv[]) {
     g_radio = radio;
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);  /* Ignore broken pipe */
+#endif
 
     /* Set callbacks */
     sr_radio_on_track_change(radio, on_track_change, NULL);

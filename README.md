@@ -14,6 +14,10 @@ Outputs raw video and audio in a NUT container to stdout, designed to be piped t
 - Configurable video resolution, frame rate
 - Custom font support
 
+## Prebuilt binaries
+
+The `Build static binaries` GitHub Action produces downloadable archives for Linux x86_64, macOS arm64, and Windows x86_64. Run it manually from the Actions tab or push a `v*` tag. The binaries include FFmpeg and FFTW, so users do not need to install those libraries. They still use the operating system's own runtime DLLs or system libraries.
+
 ## Dependencies
 
 ### macOS

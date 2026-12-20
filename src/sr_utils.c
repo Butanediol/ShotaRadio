@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 /* ===== Thread-Local Error Buffer ===== */
 
@@ -67,16 +70,28 @@ void sr_log(SRLogLevel level, const char *fmt, ...) {
 /* ===== Memory Allocation ===== */
 
 void *sr_alloc_aligned(size_t size, size_t alignment) {
+#ifdef _WIN32
+    void *ptr = _aligned_malloc(size, alignment);
+    if (!ptr) {
+        sr_set_error("Failed to allocate %zu bytes with %zu alignment", size, alignment);
+    }
+    return ptr;
+#else
     void *ptr = NULL;
     if (posix_memalign(&ptr, alignment, size) != 0) {
         sr_set_error("Failed to allocate %zu bytes with %zu alignment", size, alignment);
         return NULL;
     }
     return ptr;
+#endif
 }
 
 void sr_free_aligned(void *ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
     free(ptr);  /* posix_memalign memory can be freed with free() */
+#endif
 }
 
 /* ===== String Utilities ===== */

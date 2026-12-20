@@ -8,7 +8,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include <errno.h>
 
 #include <libavutil/error.h>
@@ -23,7 +27,11 @@ static int write_packet(void *opaque, const uint8_t *buf, int buf_size) {
     int total = 0;
 
     while (total < buf_size) {
+#ifdef _WIN32
+        int written = _write(fd, buf + total, buf_size - total);
+#else
         ssize_t written = write(fd, buf + total, buf_size - total);
+#endif
         if (written < 0) {
             if (errno == EINTR) {
                 continue;
@@ -99,6 +107,10 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     *fd_ptr = output_fd;
 
     /* Create custom AVIOContext for writing to fd */
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wincompatible-function-pointer-types"
+#endif
     AVIOContext *avio_ctx = avio_alloc_context(
         io_buffer, io_buffer_size,
         1,  /* write flag */
@@ -107,6 +119,9 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
         write_packet,
         NULL   /* seek */
     );
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
     if (!avio_ctx) {
         av_free(io_buffer);
         free(fd_ptr);

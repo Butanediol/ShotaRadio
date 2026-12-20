@@ -14,7 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#ifdef _WIN32
+#include <io.h>
+#ifndef STDOUT_FILENO
+#define STDOUT_FILENO _fileno(stdout)
+#endif
+#else
 #include <unistd.h>
+#endif
 #include <time.h>
 
 /* ===== Internal Radio Structure ===== */
