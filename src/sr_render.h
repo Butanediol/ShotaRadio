@@ -8,6 +8,7 @@
 
 #include <shotaradio/shotaradio.h>
 #include "sr_fft.h"
+#include "sr_tempo.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -154,6 +155,15 @@ typedef struct SRRenderer {
     int bar_perc_cap;
     int bar_perc_count;
 
+    /* Multi-segment tempo & time signature state (minimal bouncing beat bars beside chromagram) */
+    SRTempoMap tempo_map;
+    double tempo_position_sec;
+    bool tempo_visible;
+    int tempo_anchor_right_x;
+    int tempo_baseline_y;
+    int tempo_max_h;
+    int tempo_min_x;
+
     /* Progress bar state */
     int64_t current_position_ms;
     int64_t current_duration_ms;
@@ -222,6 +232,17 @@ void sr_renderer_set_elements(SRRenderer *renderer,
                               const SRSpectrumElements *elements,
                               const float *bar_percussive,
                               int num_bars);
+
+/**
+ * Set detected multi-segment tempo & meter map for the top-right kinetic beat bars.
+ * Pass NULL to hide the widget for the current track.
+ */
+void sr_renderer_set_tempo_map(SRRenderer *renderer, const SRTempoMap *map);
+
+/**
+ * Update sub-millisecond playback timestamp for the kinetic beat bars.
+ */
+void sr_renderer_set_tempo_time(SRRenderer *renderer, double position_sec);
 
 /**
  * Render a frame with the given spectrum.

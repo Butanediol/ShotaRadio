@@ -1177,6 +1177,11 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     int meta_w = 0;
     int hero_center_y = 0;
 
+    /* Rebuild spectrum gradient LUT early so right edge matches spectrum exactly */
+    if (!fullscreen && renderer->cached_num_bars > 0) {
+        rebuild_spectrum_luts(renderer, renderer->cached_num_bars);
+    }
+
     if (has_cover) {
         /* Place cover on left, clamped nicely to margin_x */
         draw_cover_with_shadow(hero,
@@ -1321,8 +1326,8 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
                       renderer->time_y, dur_str, renderer->colors.text, 0.52f);
     }
 
-    /* Rebuild spectrum gradient LUT */
-    if (renderer->cached_num_bars > 0) {
+    /* Rebuild spectrum gradient LUT (fullscreen mode only; non-fullscreen rebuilt earlier) */
+    if (fullscreen && renderer->cached_num_bars > 0) {
         rebuild_spectrum_luts(renderer, renderer->cached_num_bars);
     }
 
@@ -1425,6 +1430,24 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
                 vis_cols++;
             }
             renderer->spec_hdr_cols_visible = vis_cols;
+
+            /* Position minimal bouncing beat bars right beside the 12-semitone chromagram */
+            renderer->tempo_visible = renderer->tempo_map.valid && renderer->tempo_map.count > 0;
+            if (renderer->tempo_visible) {
+                int sep_gap = clampi(bl_w / 55, 22, 56);
+                renderer->tempo_anchor_right_x = renderer->chroma_x - sep_gap;
+                renderer->tempo_baseline_y = renderer->chroma_y + renderer->chroma_bar_h;
+                renderer->tempo_max_h = clampi((int)((float)renderer->chroma_bar_h * 1.75f + 0.5f), 24, 72);
+                renderer->tempo_min_x = cx;
+                if (renderer->tempo_anchor_right_x > renderer->tempo_min_x + 36) {
+                    fill_rect_blend(&base, renderer->chroma_x - sep_gap / 2, div_y, 1, 10,
+                                    0x29FFFFFFu, false);
+                } else {
+                    renderer->tempo_visible = false;
+                }
+            }
+        } else {
+            renderer->tempo_visible = false;
         }
 
         /* Unified hard-edged element telemetry strip below frequency axis (KICK, BASS, SNARE, HATS + H/P) */
@@ -1520,6 +1543,7 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
         renderer->hud_visible = false;
         renderer->hud_show_freq = false;
         renderer->spec_hdr_visible = false;
+        renderer->tempo_visible = false;
         renderer->overlay_x = 0;
         renderer->overlay_y = 0;
         renderer->overlay_w = w;
@@ -1671,6 +1695,7 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     free(renderer->bar_grad_lut);
     free(renderer->bar_row_shade);
     free(renderer->bar_percussive_copy);
+    sr_tempo_map_free(&renderer->tempo_map);
 
     free(renderer);
 }
@@ -1702,6 +1727,10 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
     sr_strlcpy(renderer->track_artist, info->artist, sizeof(renderer->track_artist));
     sr_strlcpy(renderer->track_album, info->album, sizeof(renderer->track_album));
     renderer->current_duration_ms = info->duration_ms;
+
+    /* Reset tempo map state until analyzed for this track */
+    sr_tempo_map_free(&renderer->tempo_map);
+    renderer->tempo_position_sec = 0.0;
 
     /* Resize cover art with aspect ratio preservation (gamma-correct sRGB) */
     renderer->cover_size = renderer->layout.cover_size;
@@ -1854,6 +1883,20 @@ void sr_renderer_set_elements(SRRenderer *renderer,
     } else {
         renderer->bar_perc_count = 0;
     }
+}
+
+void sr_renderer_set_tempo_map(SRRenderer *renderer, const SRTempoMap *map) {
+    if (!renderer) return;
+    sr_tempo_map_free(&renderer->tempo_map);
+    if (map && map->valid && map->count > 0) {
+        sr_tempo_map_copy(&renderer->tempo_map, map);
+    }
+    renderer->cache_valid = false;
+}
+
+void sr_renderer_set_tempo_time(SRRenderer *renderer, double position_sec) {
+    if (!renderer) return;
+    renderer->tempo_position_sec = (position_sec > 0.0) ? position_sec : 0.0;
 }
 
 void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bars) {
@@ -2095,6 +2138,132 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         format_time_str(renderer->current_position_ms, elapsed_str, sizeof(elapsed_str));
         draw_time_str(fb, renderer, renderer->prog_x, renderer->time_y,
                       elapsed_str, renderer->colors.text, 0.58f);
+    }
+
+    /* Draw minimal bouncing beat bars in spectrogram header right beside the chromagram */
+    if (renderer->tempo_visible && renderer->spec_hdr_visible &&
+        renderer->tempo_map.valid && renderer->tempo_map.count > 0) {
+        const SRTempoSegment *seg = sr_tempo_map_segment_at(
+            &renderer->tempo_map, renderer->tempo_position_sec, NULL);
+        if (seg && seg->info.valid && seg->info.beats_per_bar >= 2 &&
+            seg->info.bar_period_sec > 0.05) {
+            const SRTempoInfo *tp = &seg->info;
+            int n = tp->beats_per_bar;
+            if (n > SR_TEMPO_MAX_BEATS_PER_BAR) n = SR_TEMPO_MAX_BEATS_PER_BAR;
+
+            int num_groups = (tp->group_count >= 1 && tp->group_count <= 4) ? tp->group_count : 1;
+            int num_group_gaps = num_groups - 1;
+            int avail_w = renderer->tempo_anchor_right_x - renderer->tempo_min_x;
+            int bar_w = clampi(renderer->chroma_bar_w + 2, 8, 26);
+            int gap_unit = clampi(renderer->chroma_bar_gap + 1, 3, 10);
+            int gap_group = gap_unit * 2 + 3;
+            int total_gaps = (n - 1 - num_group_gaps) * gap_unit + num_group_gaps * gap_group;
+            int total_w = n * bar_w + total_gaps;
+
+            if (total_w > avail_w && avail_w > 0) {
+                gap_unit = clampi(gap_unit - 1, 2, 8);
+                gap_group = gap_unit * 2 + 2;
+                total_gaps = (n - 1 - num_group_gaps) * gap_unit + num_group_gaps * gap_group;
+                bar_w = clampi((avail_w - total_gaps) / n, 4, bar_w);
+                total_w = n * bar_w + total_gaps;
+            }
+
+            int origin_x = renderer->tempo_anchor_right_x - total_w;
+            if (origin_x >= renderer->tempo_min_x && bar_w >= 4) {
+                int baseline_y = renderer->tempo_baseline_y;
+                int max_h = renderer->tempo_max_h;
+                double pos_sec = renderer->tempo_position_sec;
+
+                /* Track-adaptive live loudness scaling */
+                float ref_db = (renderer->tempo_map.ref_rms_db < -1.0f &&
+                                renderer->tempo_map.ref_rms_db > -55.0f)
+                    ? renderer->tempo_map.ref_rms_db : -14.0f;
+                float cur_db = renderer->has_elements ? renderer->elements.loudness_db : ref_db;
+                float loud_t = clampf((cur_db - (ref_db - 24.0f)) / 26.0f, 0.0f, 1.0f);
+                float loud_scale = 0.22f + 0.78f * powf(loud_t, 0.85f);
+
+                double bar_phase = fmod(pos_sec - tp->downbeat_sec, tp->bar_period_sec);
+                if (bar_phase < 0.0) bar_phase += tp->bar_period_sec;
+                bar_phase /= tp->bar_period_sec;
+                if (bar_phase >= 1.0) bar_phase = 0.0;
+
+                double cell_pos = bar_phase * (double)n;
+                int active = clampi((int)floor(cell_pos), 0, n - 1);
+                float beat_frac = clampf((float)(cell_pos - (double)active), 0.0f, 1.0f);
+                double beat_step_sec = tp->bar_period_sec / (double)n;
+
+                uint32_t c_sp_mid = renderer->colors.spectrum;
+                uint32_t c_sp_top = renderer->colors.spectrum_peak;
+                uint32_t pk_rgb = c_sp_top & 0x00FFFFFFu;
+
+                int cx_cur = origin_x;
+                int g_idx = 0;
+                int g_rem = (tp->group_sizes[0] > 0) ? tp->group_sizes[0] : n;
+
+                for (int i = 0; i < n; i++) {
+                    bool is_downbeat = (i == 0);
+                    float age_beats = (i == active)
+                        ? beat_frac
+                        : ((float)((active - i + n) % n) + beat_frac);
+                    float dt_hit = age_beats * (float)beat_step_sec;
+
+                    float rise = 1.0f - expf(-age_beats * 42.0f);
+                    float decay = expf(-dt_hit * 3.1f) * (0.35f + 0.65f * expf(-age_beats * 0.95f));
+                    float h_norm = clampf(rise * decay * loud_scale, 0.0f, 1.0f);
+                    int bar_h = clampi((int)(h_norm * (float)max_h + 0.5f), 2, max_h);
+                    int top_y = baseline_y - bar_h;
+
+                    if (bar_h <= 2) {
+                        uint32_t stub_c = is_downbeat ? (pk_rgb | 0x60000000u) : 0x28FFFFFFu;
+                        fill_rect_blend(fb, cx_cur, top_y, bar_w, bar_h, stub_c, false);
+                    } else {
+                        uint32_t col_bot = c_sp_mid;
+                        uint32_t col_top = is_downbeat
+                            ? lerp_argb(c_sp_top, 0xFFFFFFFFu, 0.45f * decay)
+                            : c_sp_top;
+                        uint8_t base_a = clamp_u8((0.42f + 0.56f * h_norm) * 255.0f);
+                        int cap_h = (bar_h > 3) ? 2 : 0;
+
+                        for (int py = top_y + cap_h; py < baseline_y; py++) {
+                            if (py < 0 || py >= fb->height) continue;
+                            float t = (bar_h > 1)
+                                ? (float)(baseline_y - 1 - py) / (float)(bar_h - 1)
+                                : 1.0f;
+                            uint32_t rc = lerp_argb(col_bot, col_top, t);
+                            uint8_t ra = clamp_u8((float)base_a * (0.70f + 0.30f * t));
+                            fill_rect_blend(fb, cx_cur, py, bar_w, 1,
+                                            (rc & 0x00FFFFFFu) | ((uint32_t)ra << 24), false);
+                        }
+
+                        if (cap_h > 0) {
+                            uint32_t cap_c = is_downbeat
+                                ? lerp_argb(c_sp_top, 0xFFFFFFFFu, 0.65f * decay)
+                                : lerp_argb(c_sp_top, 0xFFFFFFFFu, 0.28f * decay);
+                            fill_rect_blend(fb, cx_cur, top_y, bar_w, cap_h,
+                                            (cap_c & 0x00FFFFFFu) | 0xF5000000u, false);
+                        }
+                    }
+
+                    /* Beat-1 underline pip matching chromagram's key_root underline pip */
+                    if (is_downbeat) {
+                        fill_rect_blend(fb, cx_cur, baseline_y + 2, bar_w, 2,
+                                        pk_rgb | (active == 0 ? 0xF8000000u : 0xB8000000u), false);
+                    }
+
+                    cx_cur += bar_w;
+                    if (i < n - 1) {
+                        g_rem--;
+                        if (g_rem <= 0 && g_idx + 1 < num_groups) {
+                            cx_cur += gap_group;
+                            g_idx++;
+                            g_rem = (tp->group_sizes[g_idx] > 0) ? tp->group_sizes[g_idx] : (n - i - 1);
+                        } else {
+                            cx_cur += gap_unit;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /* On-spectrogram annotations: header, chromagram, active baseline, centroid needle, peak callouts */

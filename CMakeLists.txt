@@ -31,6 +31,7 @@ set(SHOTARADIO_SOURCES
     src/shotaradio.c
     src/sr_audio.c
     src/sr_fft.c
+    src/sr_tempo.c
     src/sr_render.c
     src/sr_muxer.c
     src/sr_playlist.c

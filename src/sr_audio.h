@@ -109,4 +109,12 @@ const SRTrackInfo *sr_audio_decoder_get_track_info(SRAudioDecoder *decoder);
  */
 int64_t sr_audio_decoder_get_position(SRAudioDecoder *decoder);
 
+/**
+ * Get current position in the track with sub-millisecond precision.
+ *
+ * @param decoder Decoder instance
+ * @return Position in seconds, or negative on error
+ */
+double sr_audio_decoder_get_position_sec(SRAudioDecoder *decoder);
+
 #endif /* SR_AUDIO_H */

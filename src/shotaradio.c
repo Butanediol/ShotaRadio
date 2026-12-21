@@ -7,6 +7,7 @@
 #include "sr_utils.h"
 #include "sr_audio.h"
 #include "sr_fft.h"
+#include "sr_tempo.h"
 #include "sr_render.h"
 #include "sr_muxer.h"
 #include "sr_playlist.h"
@@ -411,6 +412,34 @@ static bool load_next_track(SRRadio *radio) {
     /* Update renderer with new track */
     sr_renderer_set_track(radio->renderer, info);
 
+    /* Analyze variable-BPM & non-4/4 meter timeline (ArrowVortex-based) */
+    SRTempoMap tempo_map;
+    if (sr_tempo_map_analyze_file(filepath, &tempo_map)) {
+        sr_renderer_set_tempo_map(radio->renderer, &tempo_map);
+        if (tempo_map.count == 1) {
+            const SRTempoInfo *t = &tempo_map.segments[0].info;
+            SR_LOG_INFO("Detected tempo: %.2f BPM, %d/%d, offset %.3fs, downbeat %.3fs (conf %.2f / meter %.2f)",
+                        t->bpm, t->time_sig_num, t->time_sig_den,
+                        t->offset_sec, t->downbeat_sec,
+                        t->confidence, t->meter_confidence);
+        } else {
+            SR_LOG_INFO("Detected %d tempo segments (%.2f - %.2f BPM):",
+                        tempo_map.count, tempo_map.min_bpm, tempo_map.max_bpm);
+            for (int i = 0; i < tempo_map.count; i++) {
+                const SRTempoSegment *s = &tempo_map.segments[i];
+                SR_LOG_INFO("  [%.2fs - %.2fs] %.2f BPM, %d/%d (db %.3fs, conf %.2f / meter %.2f)",
+                            s->start_sec, s->end_sec, s->info.bpm,
+                            s->info.time_sig_num, s->info.time_sig_den,
+                            s->info.downbeat_sec, s->info.confidence,
+                            s->info.meter_confidence);
+            }
+        }
+        sr_tempo_map_free(&tempo_map);
+    } else {
+        sr_renderer_set_tempo_map(radio->renderer, NULL);
+        SR_LOG_DEBUG("Tempo detection unavailable for: %s", filepath);
+    }
+
     /* Reset spectrum */
     sr_spectrum_reset(radio->spectrum);
 
@@ -514,9 +543,13 @@ SRError sr_radio_run(SRRadio *radio) {
         }
 
         if (!skip_video) {
-            /* Get current position for progress bar */
+            /* Get current position for progress bar and sub-ms beat sequencer */
             int64_t position_ms = sr_audio_decoder_get_position(radio->audio);
             sr_renderer_set_position(radio->renderer, position_ms, radio->current_track.duration_ms);
+            double pos_sec = sr_audio_decoder_get_position_sec(radio->audio) -
+                             0.5 * (double)samples_per_frame / (double)radio->config.audio_sample_rate;
+            if (pos_sec < 0.0) pos_sec = 0.0;
+            sr_renderer_set_tempo_time(radio->renderer, pos_sec);
 
             /* Analyze spectrum */
             sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);

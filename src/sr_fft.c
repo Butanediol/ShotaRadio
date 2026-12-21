@@ -198,6 +198,7 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     spectrum->elements.percussive_ratio = 0.5f;
     spectrum->elements.key_root = -1;
     spectrum->elements.chord_root = -1;
+    spectrum->elements.loudness_db = -60.0f;
     spectrum->key_corr_current = -2.0f;
     spectrum->chord_score_current = -2.0f;
 
@@ -338,6 +339,20 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
 
     /* Fill FFT input with windowed mono samples */
     int copy_frames = (num_frames < spectrum->fft_size) ? num_frames : spectrum->fft_size;
+
+    /* Compute frame mono RMS loudness for adaptive beat-bar height scaling */
+    float rms_sum_sq = 0.0f;
+    for (int i = 0; i < num_frames; i++) {
+        const float *frame = samples + i * channels;
+        float mono = 0.0f;
+        for (int channel = 0; channel < channels; channel++) {
+            mono += frame[channel];
+        }
+        mono /= (float)channels;
+        rms_sum_sq += mono * mono;
+    }
+    float frame_rms = (num_frames > 0) ? sqrtf(rms_sum_sq / (float)num_frames) : 0.0f;
+    float inst_loud_db = (frame_rms > 1e-6f) ? (20.0f * log10f(frame_rms)) : -80.0f;
 
     /* Keep a rolling analysis window so visual motion stays stable at high FPS. */
     if (copy_frames < spectrum->fft_size) {
@@ -818,6 +833,7 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
     float h_ratio_raw = (total_energy > 1e-4f) ? (total_harm_sq / total_energy) : 0.5f;
     el->harmonic_ratio = smooth_env(el->harmonic_ratio, h_ratio_raw, dt, 0.120f, 0.120f);
     el->percussive_ratio = 1.0f - el->harmonic_ratio;
+    el->loudness_db = smooth_env(el->loudness_db, inst_loud_db, dt, 0.045f, 0.200f);
 
     /* 6. Active dB boost values */
     el->kick_boost_db   = el->kick   * 5.5f;
@@ -915,4 +931,5 @@ void sr_spectrum_reset(SRSpectrum *spectrum) {
     spectrum->elements.percussive_ratio = 0.5f;
     spectrum->elements.key_root = -1;
     spectrum->elements.chord_root = -1;
+    spectrum->elements.loudness_db = -60.0f;
 }

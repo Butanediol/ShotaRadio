@@ -41,6 +41,7 @@ typedef struct SRSpectrumElements {
     int dominant_midi;      /* Nearest MIDI note of dominant peak (0 if silent) */
     float centroid_hz;      /* Perceptual spectral centroid in Hz */
     float centroid_bar;     /* Smoothed spectral centroid position in bar units */
+    float loudness_db;      /* Smoothed frame RMS loudness in dBFS */
 } SRSpectrumElements;
 
 /* ===== Spectrum Analyzer ===== */

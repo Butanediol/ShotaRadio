@@ -414,3 +414,9 @@ int64_t sr_audio_decoder_get_position(SRAudioDecoder *decoder) {
 
     return position_ms;
 }
+
+double sr_audio_decoder_get_position_sec(SRAudioDecoder *decoder) {
+    if (!decoder || !decoder->fmt_ctx || decoder->out_sample_rate <= 0) return -1.0;
+
+    return (double)decoder->total_samples_consumed / (double)decoder->out_sample_rate;
+}
