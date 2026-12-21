@@ -9,6 +9,7 @@
  *   -w, --width <n>       Video width (default: 1920)
  *   -h, --height <n>      Video height (default: 1080)
  *   -r, --fps <n>         Frames per second (default: 30)
+ *   -p, --pix-fmt <fmt>   Output video pixel format: yuv420p, nv12, rgba, yuv444p (default: yuv420p)
  *   -f, --font <path>     Path to TTF font file (required)
  *   -s, --shuffle         Enable shuffle mode
  *   -l, --loop            Enable repeat/loop mode
@@ -19,7 +20,7 @@
  *       --version         Print version and exit
  *       --help            Print this help and exit
  *
- * Output is raw YUV420p + PCM audio in NUT container to stdout.
+ * Output is raw video (default YUV420p) + PCM audio in NUT container to stdout.
  * Pipe to ffmpeg for encoding:
  *
  *   shotaradio-cli -f font.ttf ./music | ffmpeg -f nut -i - -c:v libx264 -c:a aac out.mp4
@@ -64,12 +65,14 @@ static void print_usage(const char *progname) {
         "Usage: %s [options] <music-dir>\n"
         "\n"
         "Generate video stream from audio files with visualizations.\n"
-        "Output: NUT container (raw YUV420p + PCM float) to stdout.\n"
+        "Output: NUT container (raw video + PCM float) to stdout.\n"
         "\n"
         "Options:\n"
         "  -w, --width <n>       Video width (default: 1920)\n"
         "  -h, --height <n>      Video height (default: 1080)\n"
         "  -r, --fps <n>         Frames per second (default: 30)\n"
+        "  -p, --pix-fmt <fmt>   Output video pixel format (default: yuv420p)\n"
+        "                        Supported: yuv420p, nv12, rgba, yuv444p\n"
         "  -f, --font <path>     Path to TTF font file (required)\n"
         "  -s, --shuffle         Enable shuffle mode\n"
         "  -l, --loop            Enable repeat/loop mode\n"
@@ -85,6 +88,10 @@ static void print_usage(const char *progname) {
         "  %s -f /usr/share/fonts/TTF/OpenSans-Regular.ttf ./music | \\\n"
         "    ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4\n"
         "\n"
+        "  # Offload RGBA->YUV420p conversion to FFmpeg\n"
+        "  %s -f font.ttf --pix-fmt rgba ./music | \\\n"
+        "    ffmpeg -f nut -i - -c:v libx264 -pix_fmt yuv420p -c:a aac output.mp4\n"
+        "\n"
         "  # Stream to YouTube\n"
         "  %s -f font.ttf -s -l ./music | \\\n"
         "    ffmpeg -f nut -i - -c:v libx264 -preset fast -c:a aac \\\n"
@@ -93,7 +100,7 @@ static void print_usage(const char *progname) {
         "  # Preview with mpv\n"
         "  %s -f font.ttf ./music | mpv -\n"
         "\n",
-        progname, progname, progname, progname
+        progname, progname, progname, progname, progname
     );
 }
 
@@ -130,6 +137,7 @@ int main(int argc, char *argv[]) {
     int width = 1920;
     int height = 1080;
     int fps = 30;
+    SRPixelFormat pixel_format = SR_PIX_FMT_YUV420P;
     const char *font_path = NULL;
     bool shuffle = false;
     bool loop = false;
@@ -142,6 +150,7 @@ int main(int argc, char *argv[]) {
         {"width",   required_argument, NULL, 'w'},
         {"height",  required_argument, NULL, 'h'},
         {"fps",     required_argument, NULL, 'r'},
+        {"pix-fmt", required_argument, NULL, 'p'},
         {"font",    required_argument, NULL, 'f'},
         {"shuffle", no_argument,       NULL, 's'},
         {"loop",    no_argument,       NULL, 'l'},
@@ -155,7 +164,7 @@ int main(int argc, char *argv[]) {
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "w:h:r:f:slb:vDR", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "w:h:r:p:f:slb:vDR", long_options, NULL)) != -1) {
         switch (opt) {
             case 'w':
                 width = atoi(optarg);
@@ -165,6 +174,12 @@ int main(int argc, char *argv[]) {
                 break;
             case 'r':
                 fps = atoi(optarg);
+                break;
+            case 'p':
+                if (!sr_pixel_format_from_name(optarg, &pixel_format)) {
+                    fprintf(stderr, "Error: Unsupported pixel format '%s' (supported: yuv420p, nv12, rgba, yuv444p)\n", optarg);
+                    return 1;
+                }
                 break;
             case 'f':
                 font_path = optarg;
@@ -262,6 +277,7 @@ int main(int argc, char *argv[]) {
     config.video_width = width;
     config.video_height = height;
     config.video_fps = fps;
+    config.pixel_format = pixel_format;
     config.font_path = font_path;
     config.spectrum_bars = bars;
     config.layout = sr_layout_default(width, height);
@@ -313,7 +329,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "[shotaradio] Realtime mode disabled (max speed)\n");
     }
 
-    fprintf(stderr, "[shotaradio] Starting stream (%dx%d @ %d fps)...\n", width, height, fps);
+    fprintf(stderr, "[shotaradio] Starting stream (%dx%d @ %d fps, %s)...\n",
+            width, height, fps, sr_pixel_format_name(pixel_format));
     fprintf(stderr, "[shotaradio] Press Ctrl+C to stop\n");
 
     /* Run */

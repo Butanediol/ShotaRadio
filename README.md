@@ -50,6 +50,10 @@ cmake --build build
 ./build/shotaradio-cli -f /path/to/font.ttf /path/to/music | \
   ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4
 
+# Offload RGBA->YUV420p conversion to FFmpeg
+./build/shotaradio-cli -f /path/to/font.ttf --pix-fmt rgba /path/to/music | \
+  ffmpeg -f nut -i - -c:v libx264 -pix_fmt yuv420p -c:a aac output.mp4
+
 # Preview with mpv
 ./build/shotaradio-cli -f font.ttf ./music | mpv -
 
@@ -64,10 +68,11 @@ CLI options:
 - `-w, --width <n>` - Video width (default: 1920)
 - `-h, --height <n>` - Video height (default: 1080)
 - `--help` - Show help
-- `--fps <n>` - Frames per second (default: 30)
+- `-r, --fps <n>` - Frames per second (default: 30)
+- `-p, --pix-fmt <fmt>` - Output video pixel format: `yuv420p` (default), `nv12`, `rgba`, `yuv444p`
 - `-s, --shuffle` - Enable shuffle mode
 - `-l, --loop` - Enable repeat/loop mode
-- `-r, --realtime` - Enable realtime frame pacing for live streaming
+- `--no-realtime` - Disable realtime frame pacing (max speed for file output)
 
 ### Library API
 

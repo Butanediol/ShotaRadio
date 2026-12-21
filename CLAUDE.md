@@ -82,7 +82,8 @@ The library is split into distinct modules, each with its own header and impleme
    - Pre-renders static elements (text bitmaps) when track changes for performance
 
 5. **sr_muxer** (`src/sr_muxer.[ch]`)
-   - Muxes raw video (YUV420p) and audio (PCM float) into NUT container
+   - Muxes raw video (`yuv420p`, `nv12`, `rgba`, or `yuv444p`) and audio (PCM float) into NUT container
+   - Uses zero-copy fast path for `rgba` output and libswscale for YUV outputs
    - Writes directly to file descriptor (stdout by default)
    - Uses FFmpeg libavformat for container muxing
    - Manages PTS (presentation timestamps) for A/V sync
@@ -193,7 +194,7 @@ The library outputs NUT container format because:
 - Can handle variable frame sizes
 
 Format details:
-- Video: Raw YUV420p frames (no compression)
-- Audio: PCM float planar (no compression)
+- Video: Raw video frames (`yuv420p` default, configurable via `--pix-fmt` / `SRConfig.pixel_format`: `yuv420p`, `nv12`, `rgba`, `yuv444p`)
+- Audio: PCM float interleaved (`pcm_f32le`)
 - Container: NUT
 - Written to stdout (or custom fd) via FFmpeg's custom I/O callbacks

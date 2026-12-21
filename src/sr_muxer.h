@@ -20,10 +20,12 @@ typedef struct SRMuxer {
     AVStream *video_stream;
     AVStream *audio_stream;
 
-    /* Video (RGBA input, YUV420P output) */
+    /* Video (RGBA input, configurable output pixel format) */
     int video_width;
     int video_height;
     int video_fps;
+    SRPixelFormat pixel_format;
+    enum AVPixelFormat av_pix_fmt;
     int video_frame_size;
     struct SwsContext *sws_ctx;
     int64_t video_pts;
@@ -50,6 +52,7 @@ typedef struct SRMuxer {
  * @param video_width Video frame width
  * @param video_height Video frame height
  * @param video_fps Video frames per second
+ * @param pixel_format Output video pixel format
  * @param audio_sample_rate Audio sample rate
  * @param audio_channels Audio channel count
  * @param output_fd Output file descriptor (e.g., 1 for stdout)
@@ -57,6 +60,7 @@ typedef struct SRMuxer {
  * @return New muxer, or NULL on error
  */
 SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
+                         SRPixelFormat pixel_format,
                          int audio_sample_rate, int audio_channels,
                          int output_fd, bool realtime);
 

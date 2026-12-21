@@ -51,11 +51,45 @@ static int write_packet(void *opaque, const uint8_t *buf, int buf_size) {
     return total;
 }
 
+/* Resolve public SRPixelFormat to FFmpeg pixel format and NUT FourCC tag */
+static bool sr_resolve_pixel_format(SRPixelFormat fmt,
+                                    enum AVPixelFormat *av_fmt,
+                                    uint32_t *codec_tag) {
+    switch (fmt) {
+        case SR_PIX_FMT_YUV420P:
+            *av_fmt = AV_PIX_FMT_YUV420P;
+            *codec_tag = MKTAG('I', '4', '2', '0');
+            return true;
+        case SR_PIX_FMT_NV12:
+            *av_fmt = AV_PIX_FMT_NV12;
+            *codec_tag = MKTAG('N', 'V', '1', '2');
+            return true;
+        case SR_PIX_FMT_RGBA:
+            *av_fmt = AV_PIX_FMT_RGBA;
+            *codec_tag = MKTAG('R', 'G', 'B', 'A');
+            return true;
+        case SR_PIX_FMT_YUV444P:
+            *av_fmt = AV_PIX_FMT_YUV444P;
+            *codec_tag = MKTAG('4', '4', '4', 'P');
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* ===== Public API ===== */
 
 SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
+                         SRPixelFormat pixel_format,
                          int audio_sample_rate, int audio_channels,
                          int output_fd, bool realtime) {
+    enum AVPixelFormat av_pix_fmt;
+    uint32_t codec_tag;
+    if (!sr_resolve_pixel_format(pixel_format, &av_pix_fmt, &codec_tag)) {
+        sr_set_error("Unsupported output pixel format");
+        return NULL;
+    }
+
     SRMuxer *muxer = calloc(1, sizeof(SRMuxer));
     if (!muxer) {
         sr_set_error("Failed to allocate muxer");
@@ -65,22 +99,28 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->video_width = video_width;
     muxer->video_height = video_height;
     muxer->video_fps = video_fps;
-    muxer->sws_ctx = sws_getContext(
-        video_width, video_height, AV_PIX_FMT_RGBA,
-        video_width, video_height, AV_PIX_FMT_YUV420P,
-        SWS_AREA | SWS_ACCURATE_RND, NULL, NULL, NULL
-    );
-    if (!muxer->sws_ctx) {
-        sr_set_error("Failed to create RGBA to YUV converter");
-        free(muxer);
-        return NULL;
+    muxer->pixel_format = pixel_format;
+    muxer->av_pix_fmt = av_pix_fmt;
+
+    if (av_pix_fmt != AV_PIX_FMT_RGBA) {
+        muxer->sws_ctx = sws_getContext(
+            video_width, video_height, AV_PIX_FMT_RGBA,
+            video_width, video_height, av_pix_fmt,
+            SWS_AREA | SWS_ACCURATE_RND, NULL, NULL, NULL
+        );
+        if (!muxer->sws_ctx) {
+            sr_set_error("Failed to create RGBA pixel format converter");
+            sr_muxer_destroy(muxer);
+            return NULL;
+        }
     }
+
     muxer->video_frame_size = av_image_get_buffer_size(
-        AV_PIX_FMT_YUV420P, video_width, video_height, 1
+        av_pix_fmt, video_width, video_height, 1
     );
     if (muxer->video_frame_size <= 0) {
         sr_set_error("Failed to compute video frame size");
-        free(muxer);
+        sr_muxer_destroy(muxer);
         return NULL;
     }
     muxer->audio_sample_rate = audio_sample_rate;
@@ -91,7 +131,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
 #ifdef _WIN32
     if (_setmode(output_fd, _O_BINARY) == -1) {
         sr_set_error("Failed to set output descriptor to binary mode");
-        free(muxer);
+        sr_muxer_destroy(muxer);
         return NULL;
     }
 #endif
@@ -101,7 +141,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     uint8_t *io_buffer = av_malloc(io_buffer_size);
     if (!io_buffer) {
         sr_set_error("Failed to allocate I/O buffer");
-        free(muxer);
+        sr_muxer_destroy(muxer);
         return NULL;
     }
 
@@ -109,7 +149,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     int *fd_ptr = malloc(sizeof(int));
     if (!fd_ptr) {
         av_free(io_buffer);
-        free(muxer);
+        sr_muxer_destroy(muxer);
         sr_set_error("Failed to allocate fd pointer");
         return NULL;
     }
@@ -134,7 +174,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     if (!avio_ctx) {
         av_free(io_buffer);
         free(fd_ptr);
-        free(muxer);
+        sr_muxer_destroy(muxer);
         sr_set_error("Failed to create AVIO context");
         return NULL;
     }
@@ -144,7 +184,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     if (ret < 0 || !muxer->fmt_ctx) {
         avio_context_free(&avio_ctx);
         free(fd_ptr);
-        free(muxer);
+        sr_muxer_destroy(muxer);
         sr_set_error("Failed to create NUT output context");
         return NULL;
     }
@@ -157,7 +197,7 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
     muxer->fmt_ctx->pb->seekable = 0;
     muxer->fmt_ctx->max_interleave_delta = 0;
 
-    /* Create video stream (raw YUV420P) */
+    /* Create video stream */
     muxer->video_stream = avformat_new_stream(muxer->fmt_ctx, NULL);
     if (!muxer->video_stream) {
         sr_muxer_destroy(muxer);
@@ -167,10 +207,10 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
 
     muxer->video_stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
     muxer->video_stream->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
-    muxer->video_stream->codecpar->format = AV_PIX_FMT_YUV420P;
+    muxer->video_stream->codecpar->format = av_pix_fmt;
     muxer->video_stream->codecpar->width = video_width;
     muxer->video_stream->codecpar->height = video_height;
-    muxer->video_stream->codecpar->codec_tag = MKTAG('I', '4', '2', '0');
+    muxer->video_stream->codecpar->codec_tag = codec_tag;
     muxer->video_stream->time_base = (AVRational){1, video_fps};
     muxer->video_stream->avg_frame_rate = (AVRational){video_fps, 1};
     muxer->video_stream->r_frame_rate = (AVRational){video_fps, 1};
@@ -203,8 +243,9 @@ SRMuxer *sr_muxer_create(int video_width, int video_height, int video_fps,
         return NULL;
     }
 
-    SR_LOG_DEBUG("Created muxer: %dx%d@%dfps, %dHz %dch audio",
+    SR_LOG_DEBUG("Created muxer: %dx%d@%dfps (%s), %dHz %dch audio",
                  video_width, video_height, video_fps,
+                 sr_pixel_format_name(pixel_format),
                  audio_sample_rate, audio_channels);
 
     return muxer;
@@ -256,36 +297,67 @@ SRError sr_muxer_write_video(SRMuxer *muxer,
         muxer->header_written = true;
     }
 
-    av_packet_unref(muxer->packet);
-    int ret = av_new_packet(muxer->packet, muxer->video_frame_size);
-    if (ret < 0) {
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
-    }
+    int ret;
+    AVPacket direct_packet = {0};
+    AVPacket *out_packet = muxer->packet;
 
-    uint8_t *dst_data[4];
-    int dst_linesize[4];
-    ret = av_image_fill_arrays(dst_data, dst_linesize, muxer->packet->data,
-                               AV_PIX_FMT_YUV420P, muxer->video_width,
-                               muxer->video_height, 1);
-    if (ret < 0) {
+    if (muxer->av_pix_fmt == AV_PIX_FMT_RGBA) {
+        int expected_stride = muxer->video_width * 4;
+        if (stride == expected_stride) {
+            /* Zero-copy fast path: write directly from renderer RGBA buffer */
+            direct_packet.data = (uint8_t *)rgba_data;
+            direct_packet.size = muxer->video_frame_size;
+            out_packet = &direct_packet;
+        } else {
+            av_packet_unref(muxer->packet);
+            ret = av_new_packet(muxer->packet, muxer->video_frame_size);
+            if (ret < 0) {
+                return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
+            }
+
+            const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
+            const int src_linesize[4] = {stride, 0, 0, 0};
+            ret = av_image_copy_to_buffer(muxer->packet->data, muxer->video_frame_size,
+                                          src_data, src_linesize,
+                                          AV_PIX_FMT_RGBA,
+                                          muxer->video_width, muxer->video_height, 1);
+            if (ret < 0) {
+                av_packet_unref(muxer->packet);
+                return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to pack video frame");
+            }
+        }
+    } else {
         av_packet_unref(muxer->packet);
-        return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to prepare video frame");
+        ret = av_new_packet(muxer->packet, muxer->video_frame_size);
+        if (ret < 0) {
+            return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to allocate video packet");
+        }
+
+        uint8_t *dst_data[4];
+        int dst_linesize[4];
+        ret = av_image_fill_arrays(dst_data, dst_linesize, muxer->packet->data,
+                                   muxer->av_pix_fmt, muxer->video_width,
+                                   muxer->video_height, 1);
+        if (ret < 0) {
+            av_packet_unref(muxer->packet);
+            return sr_set_error_code(SR_ERROR_ENCODE_FAILED, "Failed to prepare video frame");
+        }
+
+        const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
+        const int src_linesize[4] = {stride, 0, 0, 0};
+        sws_scale(muxer->sws_ctx, src_data, src_linesize, 0, muxer->video_height,
+                  dst_data, dst_linesize);
     }
 
-    const uint8_t *src_data[4] = {rgba_data, NULL, NULL, NULL};
-    const int src_linesize[4] = {stride, 0, 0, 0};
-    sws_scale(muxer->sws_ctx, src_data, src_linesize, 0, muxer->video_height,
-              dst_data, dst_linesize);
-
-    muxer->packet->stream_index = muxer->video_stream->index;
-    muxer->packet->pts = muxer->video_pts++;
-    muxer->packet->dts = muxer->packet->pts;
-    muxer->packet->duration = 1;
+    out_packet->stream_index = muxer->video_stream->index;
+    out_packet->pts = muxer->video_pts++;
+    out_packet->dts = out_packet->pts;
+    out_packet->duration = 1;
 
     AVRational fps_timebase = {1, muxer->video_fps};
-    av_packet_rescale_ts(muxer->packet, fps_timebase, muxer->video_stream->time_base);
+    av_packet_rescale_ts(out_packet, fps_timebase, muxer->video_stream->time_base);
 
-    ret = av_write_frame(muxer->fmt_ctx, muxer->packet);
+    ret = av_write_frame(muxer->fmt_ctx, out_packet);
     if (ret < 0) {
         char errbuf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, errbuf, sizeof(errbuf));

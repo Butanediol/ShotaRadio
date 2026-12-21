@@ -3,8 +3,8 @@
  * @brief ShotaRadio - Audio-to-video stream generator library
  *
  * A pure C library that generates video streams from audio files with
- * visualizations. Outputs raw YUV420p video + PCM audio in NUT container
- * to stdout for piping to FFmpeg, OBS, or other tools.
+ * visualizations. Outputs raw video (YUV420p, NV12, RGBA, or YUV444p) +
+ * PCM audio in NUT container to stdout for piping to FFmpeg, OBS, or other tools.
  *
  * @example
  * ```c
@@ -67,6 +67,16 @@ typedef enum SRError {
     SR_ERROR_ALREADY_RUNNING = -13,
 } SRError;
 
+/* ===== Video Pixel Formats ===== */
+
+/** Output video pixel format for the NUT stream */
+typedef enum SRPixelFormat {
+    SR_PIX_FMT_YUV420P = 0,       /* Planar YUV 4:2:0 (default, lowest bandwidth) */
+    SR_PIX_FMT_NV12,              /* Semi-planar YUV 4:2:0 (hardware encoder friendly) */
+    SR_PIX_FMT_RGBA,              /* Packed 32-bit RGBA (zero conversion CPU) */
+    SR_PIX_FMT_YUV444P,           /* Planar YUV 4:4:4 (full chroma resolution) */
+} SRPixelFormat;
+
 /* ===== Opaque Types ===== */
 
 /** Opaque handle for the radio instance */
@@ -119,6 +129,7 @@ typedef struct SRConfig {
     int video_width;              /* Output video width (default: 1920) */
     int video_height;             /* Output video height (default: 1080) */
     int video_fps;                /* Frames per second (default: 30) */
+    SRPixelFormat pixel_format;   /* Output video pixel format (default: SR_PIX_FMT_YUV420P) */
 
     /* Audio settings */
     int audio_sample_rate;        /* Audio sample rate (default: 48000) */
@@ -190,6 +201,23 @@ SR_API SRLayout sr_layout_default(int width, int height);
  * @return Default colors configuration
  */
 SR_API SRColors sr_colors_default(void);
+
+/**
+ * Get the canonical string name for a pixel format (e.g., "yuv420p", "rgba").
+ *
+ * @param fmt Pixel format enum value
+ * @return Canonical name string, or NULL if unknown
+ */
+SR_API const char *sr_pixel_format_name(SRPixelFormat fmt);
+
+/**
+ * Parse a pixel format name (case-insensitive).
+ *
+ * @param name Format name ("yuv420p", "nv12", "rgba", "yuv444p")
+ * @param out_fmt Output pixel format enum value
+ * @return true if valid, false otherwise
+ */
+SR_API bool sr_pixel_format_from_name(const char *name, SRPixelFormat *out_fmt);
 
 /* ===== Lifecycle Functions ===== */
 

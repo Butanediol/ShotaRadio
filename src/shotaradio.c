@@ -13,6 +13,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <signal.h>
 #ifdef _WIN32
 #include <io.h>
@@ -111,6 +112,7 @@ SRConfig sr_config_default(void) {
     config.video_width = 1920;
     config.video_height = 1080;
     config.video_fps = 30;
+    config.pixel_format = SR_PIX_FMT_YUV420P;
 
     config.audio_sample_rate = 48000;
     config.audio_channels = 2;
@@ -130,6 +132,51 @@ SRConfig sr_config_default(void) {
     config.output_fd = STDOUT_FILENO;
 
     return config;
+}
+
+static bool sr_strieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+const char *sr_pixel_format_name(SRPixelFormat fmt) {
+    switch (fmt) {
+        case SR_PIX_FMT_YUV420P: return "yuv420p";
+        case SR_PIX_FMT_NV12:    return "nv12";
+        case SR_PIX_FMT_RGBA:    return "rgba";
+        case SR_PIX_FMT_YUV444P: return "yuv444p";
+        default:                 return NULL;
+    }
+}
+
+bool sr_pixel_format_from_name(const char *name, SRPixelFormat *out_fmt) {
+    if (!name || !out_fmt) return false;
+
+    if (sr_strieq(name, "yuv420p")) {
+        *out_fmt = SR_PIX_FMT_YUV420P;
+        return true;
+    }
+    if (sr_strieq(name, "nv12")) {
+        *out_fmt = SR_PIX_FMT_NV12;
+        return true;
+    }
+    if (sr_strieq(name, "rgba")) {
+        *out_fmt = SR_PIX_FMT_RGBA;
+        return true;
+    }
+    if (sr_strieq(name, "yuv444p")) {
+        *out_fmt = SR_PIX_FMT_YUV444P;
+        return true;
+    }
+
+    return false;
 }
 
 /* ===== Lifecycle Functions ===== */
@@ -196,6 +243,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
     /* Create muxer */
     radio->muxer = sr_muxer_create(
         config->video_width, config->video_height, config->video_fps,
+        config->pixel_format,
         config->audio_sample_rate, config->audio_channels,
         config->output_fd, config->realtime
     );
@@ -302,6 +350,7 @@ SRError sr_radio_set_output_fd(SRRadio *radio, int fd) {
     sr_muxer_destroy(radio->muxer);
     radio->muxer = sr_muxer_create(
         radio->config.video_width, radio->config.video_height, radio->config.video_fps,
+        radio->config.pixel_format,
         radio->config.audio_sample_rate, radio->config.audio_channels,
         fd, radio->config.realtime
     );
