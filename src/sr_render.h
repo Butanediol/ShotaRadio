@@ -163,6 +163,11 @@ typedef struct SRRenderer {
     int tempo_baseline_y;
     int tempo_max_h;
     int tempo_min_x;
+    int tempo_last_seg_idx;
+    int tempo_last_active;
+    int tempo_last_n;
+    double tempo_last_pos_sec;
+    float tempo_bar_peak[SR_TEMPO_MAX_BEATS_PER_BAR];
 
     /* Progress bar state */
     int64_t current_position_ms;

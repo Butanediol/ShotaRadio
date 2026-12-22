@@ -61,10 +61,6 @@
 #define CHROMA_FFT_SIZE 4096
 
 /* Sliding meter-change parameters */
-#define METER_MIN_TOTAL_BEATS 28
-#define METER_WIN_BEATS 16
-#define METER_STEP_BEATS 4
-#define METER_MIN_SEG_BEATS 12
 #define METER_MIN_CONF 0.42f
 
 typedef struct SROnset {
@@ -241,6 +237,21 @@ static float compute_ref_rms_db(const float *samples, int num_frames, int sample
         }
     }
     return -14.0f;
+}
+
+static float slice_rms_db(const float *samples, int num_frames, int s0, int s1) {
+    if (!samples || num_frames <= 0) return -120.0f;
+    if (s0 < 0) s0 = 0;
+    if (s1 > num_frames) s1 = num_frames;
+    if (s1 <= s0) return -120.0f;
+    double sum = 0.0;
+    int n = s1 - s0;
+    for (int i = s0; i < s1; i++) {
+        double v = (double)samples[i];
+        sum += v * v;
+    }
+    double rms = sqrt(sum / (double)n);
+    return (float)(20.0 * log10(rms + 1e-12));
 }
 
 static float float_median(float *vals, int n) {
@@ -1338,7 +1349,8 @@ static double refine_tempo_boundary(const SROnset *onsets, int num_onsets, int s
     return clampd(best_t, search_lo, search_hi);
 }
 
-static int detect_bpm_regions(const SROnset *onsets, int num_onsets,
+static int detect_bpm_regions(const float *samples, float ref_rms_db,
+                              const SROnset *onsets, int num_onsets,
                               int num_frames, int samplerate,
                               double global_bpm, SRBpmRegion **out_regions) {
     *out_regions = NULL;
@@ -1366,9 +1378,14 @@ static int detect_bpm_regions(const SROnset *onsets, int num_onsets,
         double t0 = (double)w * TEMPO_STEP_SEC;
         double t1 = t0 + TEMPO_WIN_SEC;
         if (t1 > duration) t1 = duration;
+        int s0 = (int)(t0 * samplerate);
+        int s1 = (int)(t1 * samplerate);
+        if (slice_rms_db(samples, num_frames, s0, s1) < ref_rms_db - 14.0f) {
+            continue;
+        }
         int n_sl = 0;
         SROnset *sl = copy_onsets_slice(onsets, num_onsets,
-                                        (int)(t0 * samplerate), (int)(t1 * samplerate),
+                                        s0, s1,
                                         NULL, 0, false, &n_sl);
         if (!sl || n_sl < 6) {
             free(sl);
@@ -1496,18 +1513,22 @@ static int detect_bpm_regions(const SROnset *onsets, int num_onsets,
         regs[i].end_sec = (i == nreg - 1) ? duration : t1;
 
         if (!bpms_match(regs[i].bpm, global_bpm, TEMPO_CLUSTER_TOL)) {
-            int n_sl = 0;
-            SROnset *sl = copy_onsets_slice(onsets, num_onsets,
-                                            (int)(t0 * samplerate), (int)(t1 * samplerate),
-                                            NULL, 0, false, &n_sl);
-            if (sl && n_sl >= 8) {
-                double s_reg = score_bpm_on_onsets(sl, n_sl, samplerate, regs[i].bpm);
-                double s_glb = score_bpm_on_onsets(sl, n_sl, samplerate, global_bpm);
-                if (s_reg > s_glb * 1.18) {
-                    any_beats_global = true;
+            int s0 = (int)(t0 * samplerate);
+            int s1 = (int)(t1 * samplerate);
+            if (slice_rms_db(samples, num_frames, s0, s1) >= ref_rms_db - 14.0f) {
+                int n_sl = 0;
+                SROnset *sl = copy_onsets_slice(onsets, num_onsets,
+                                                s0, s1,
+                                                NULL, 0, false, &n_sl);
+                if (sl && n_sl >= 12) {
+                    double s_reg = score_bpm_on_onsets(sl, n_sl, samplerate, regs[i].bpm);
+                    double s_glb = score_bpm_on_onsets(sl, n_sl, samplerate, global_bpm);
+                    if (s_reg > s_glb * 1.18) {
+                        any_beats_global = true;
+                    }
                 }
+                free(sl);
             }
-            free(sl);
         }
     }
 
@@ -1563,6 +1584,30 @@ static float sample_hf_mean(const float *arr, int count, double hop_rate, double
     float sum = 0.0f;
     for (int h = h0; h <= h1; h++) sum += arr[h];
     return sum / (float)(h1 - h0 + 1);
+}
+
+static void local_rms_normalize(float *arr, int n, int rad) {
+    if (!arr || n <= 1 || rad <= 0) return;
+    double *pref = malloc((size_t)(n + 1) * sizeof(double));
+    if (!pref) return;
+    pref[0] = 0.0;
+    for (int i = 0; i < n; i++) {
+        double v = (double)arr[i];
+        pref[i + 1] = pref[i] + v * v;
+    }
+    double global_rms = sqrt(pref[n] / (double)n);
+    if (global_rms < 1e-6) {
+        free(pref);
+        return;
+    }
+    double floor_term = 0.15 * global_rms;
+    for (int i = 0; i < n; i++) {
+        int a = (i - rad > 0) ? (i - rad) : 0;
+        int b = (i + rad + 1 < n) ? (i + rad + 1) : n;
+        double lrms = sqrt((pref[b] - pref[a]) / (double)(b - a));
+        arr[i] = (float)((double)arr[i] / (lrms + floor_term));
+    }
+    free(pref);
 }
 
 static void zscore_normalize(float *arr, int n) {
@@ -1668,6 +1713,11 @@ static void populate_meter_metadata(SRTempoInfo *info, int num, int den,
         info->beat_weights[0] = 1.00f;
         for (int i = 1; i < 7; i++) info->beat_weights[i] = 0.30f;
         info->beat_weights[g0] = 0.68f;
+    } else if (num == 11 || num == 13) {
+        info->group_count = 1;
+        info->group_sizes[0] = info->beats_per_bar;
+        info->beat_weights[0] = 1.00f;
+        for (int i = 1; i < info->beats_per_bar; i++) info->beat_weights[i] = 0.30f;
     } else {
         info->group_count = 1;
         info->group_sizes[0] = info->beats_per_bar;
@@ -1691,7 +1741,7 @@ static bool extract_beat_features(const float *samples, int num_frames, int samp
 
     int num_beats = (int)((seg_end - first_beat) / spb);
     if (num_beats < 8) return false;
-    if (num_beats > 1600) num_beats = 1600;
+    if (num_beats > 2400) num_beats = 2400;
 
     out_bf->low = calloc((size_t)num_beats, sizeof(float));
     out_bf->mid = calloc((size_t)num_beats, sizeof(float));
@@ -1834,37 +1884,44 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     memcpy(harm, bf->harm + k0, (size_t)n * sizeof(float));
     const float (*chroma)[12] = bf->chroma + k0;
 
+    local_rms_normalize(low, n, 24);
+    local_rms_normalize(mid, n, 24);
+    local_rms_normalize(odf, n, 24);
     zscore_normalize(low, n);
     zscore_normalize(mid, n);
     zscore_normalize(odf, n);
     zscore_normalize(harm, n);
 
-    static const int cand_m[6] = { 3, 4, 5, 6, 7, 9 };
-    static const double meter_prior[6] = { 0.06, 0.22, -0.14, 0.03, -0.18, -0.16 };
-    double meter_score[6] = { -1e9, -1e9, -1e9, -1e9, -1e9, -1e9 };
-    double meter_ac_m[6] = { -1e9, -1e9, -1e9, -1e9, -1e9, -1e9 };
-    int meter_phase[6] = { 0 };
-    int meter_split[6] = { 3, 4, 3, 3, 4, 3 };
+    static const int cand_m[8] = { 3, 4, 5, 6, 7, 9, 11, 13 };
+    static const double meter_prior[8] = { 0.05, 0.16, -0.10, 0.03, -0.12, 0.02, -0.08, -0.10 };
+    double meter_score[8] = { -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9 };
+    double meter_ac_m[8] = { -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9 };
+    int meter_phase[8] = { 0 };
+    int meter_split[8] = { 3, 4, 3, 3, 4, 3, 3, 3 };
 
-    for (int ci = 0; ci < 6; ci++) {
+    for (int ci = 0; ci < 8; ci++) {
         int m = cand_m[ci];
-        if (m == 9 && bpm < 150.0) continue;
-        if (n < m * 2 + 2) continue;
+        if (m == 9 && bpm < 145.0) continue;
+        if ((m == 11 || m == 13) && bpm < 150.0) continue;
+        if (n < m + 3) continue;
 
         double ac_m = 0.30 * scalar_autocorr(low, n, m) +
                       0.25 * scalar_autocorr(mid, n, m) +
                       0.20 * scalar_autocorr(harm, n, m) +
                       0.25 * chroma_autocorr(chroma, n, m);
-        double ac_2m = 0.30 * scalar_autocorr(low, n, m * 2) +
-                       0.25 * scalar_autocorr(mid, n, m * 2) +
-                       0.20 * scalar_autocorr(harm, n, m * 2) +
-                       0.25 * chroma_autocorr(chroma, n, m * 2);
+        double ac_score = ac_m;
+        if (n >= m * 2 + 2) {
+            double ac_2m = 0.30 * scalar_autocorr(low, n, m * 2) +
+                           0.25 * scalar_autocorr(mid, n, m * 2) +
+                           0.20 * scalar_autocorr(harm, n, m * 2) +
+                           0.25 * chroma_autocorr(chroma, n, m * 2);
+            ac_score = 0.58 * ac_m + 0.42 * ac_2m;
+        }
 
         meter_ac_m[ci] = ac_m;
-        double ac_score = 0.65 * ac_m + 0.35 * ac_2m;
 
-        double fold_low[9] = {0}, fold_mid[9] = {0}, fold_odf[9] = {0}, fold_harm[9] = {0};
-        int fold_cnt[9] = {0};
+        double fold_low[16] = {0}, fold_mid[16] = {0}, fold_odf[16] = {0}, fold_harm[16] = {0};
+        int fold_cnt[16] = {0};
         for (int k = 0; k < n; k++) {
             int r = k % m;
             fold_low[r] += low[k];
@@ -1883,10 +1940,10 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
 
         double best_p_score = -1e9;
         int best_p = 0;
-        int best_split = (m == 5) ? 3 : ((m == 7) ? 4 : ((m == 6 || m == 9) ? 3 : m));
+        int best_split = (m == 5) ? 3 : ((m == 7) ? 4 : ((m == 6 || m == 9 || m == 11 || m == 13) ? 3 : m));
 
         for (int p0 = 0; p0 < m; p0++) {
-            double accent[9];
+            double accent[16];
             for (int j = 0; j < m; j++) {
                 int r = (p0 + j) % m;
                 accent[j] = 0.40 * fold_harm[r] + 0.35 * fold_low[r] + 0.25 * fold_odf[r];
@@ -1902,14 +1959,70 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
                 ps = 0.45 * accent[0] + 0.22 * accent[2] - 0.12 * (accent[1] + accent[3]) +
                      0.20 * (fold_mid[r1] + fold_mid[r3]) - 0.10 * fold_mid[r2];
             } else if (m == 3) {
-                ps = 0.60 * accent[0] - 0.25 * (accent[1] + accent[2]);
+                ps = 0.80 * accent[0] - 0.30 * (accent[1] + accent[2]);
             } else if (m == 6) {
-                ps = 0.48 * accent[0] + 0.28 * accent[3] -
-                     0.16 * (accent[1] + accent[2] + accent[4] + accent[5]);
-                if (bpm >= 145.0) ps += 0.16;
+                ps = 0.50 * accent[0] + 0.30 * accent[3] -
+                     0.15 * (accent[1] + accent[2] + accent[4] + accent[5]);
             } else if (m == 9) {
-                ps = 0.42 * accent[0] + 0.22 * accent[3] + 0.20 * accent[6] -
-                     0.14 * (accent[1] + accent[2] + accent[4] + accent[5] + accent[7] + accent[8]);
+                double s333 = 0.40 * accent[0] + 0.20 * accent[3] + 0.20 * accent[6] -
+                              0.10 * (accent[1] + accent[2] + accent[4] + accent[5] + accent[7] + accent[8]);
+                double s2223 = 0.38 * accent[0] + 0.14 * accent[2] + 0.14 * accent[4] + 0.14 * accent[6] -
+                               0.12 * (accent[1] + accent[3] + accent[5] + accent[7] + accent[8]);
+                double s3222 = 0.38 * accent[0] + 0.14 * accent[3] + 0.14 * accent[5] + 0.14 * accent[7] -
+                               0.12 * (accent[1] + accent[2] + accent[4] + accent[6] + accent[8]);
+                ps = s333;
+                if (s2223 > ps) ps = s2223;
+                if (s3222 > ps) ps = s3222;
+            } else if (m == 11) {
+                static const int g11[4][4] = {
+                    { 0, 3, 6, 9 }, /* 3+3+3+2 */
+                    { 0, 3, 6, 8 }, /* 3+3+2+3 */
+                    { 0, 3, 5, 8 }, /* 3+2+3+3 */
+                    { 0, 4, 8, -1 } /* 4+4+3 */
+                };
+                ps = -1e9;
+                for (int t = 0; t < 4; t++) {
+                    bool is_acc[16] = { false };
+                    double s = 0.0;
+                    int n_acc = 0;
+                    for (int g = 0; g < 4; g++) {
+                        int idx = g11[t][g];
+                        if (idx >= 0) { is_acc[idx] = true; n_acc++; }
+                    }
+                    double w_sec = (n_acc > 1) ? (0.48 / (double)(n_acc - 1)) : 0.0;
+                    double w_weak = 0.65 / (double)(11 - n_acc);
+                    for (int j = 0; j < 11; j++) {
+                        if (j == 0) s += 0.40 * accent[j];
+                        else if (is_acc[j]) s += w_sec * accent[j];
+                        else s -= w_weak * accent[j];
+                    }
+                    if (s > ps) ps = s;
+                }
+            } else if (m == 13) {
+                static const int g13[4][4] = {
+                    { 0, 3, 6, 9 }, /* 3+3+3+4 */
+                    { 0, 4, 7, 10 }, /* 4+3+3+3 */
+                    { 0, 3, 6, 10 }, /* 3+3+4+3 */
+                    { 0, 4, 8, -1 }  /* 4+4+5 */
+                };
+                ps = -1e9;
+                for (int t = 0; t < 4; t++) {
+                    bool is_acc[16] = { false };
+                    double s = 0.0;
+                    int n_acc = 0;
+                    for (int g = 0; g < 4; g++) {
+                        int idx = g13[t][g];
+                        if (idx >= 0) { is_acc[idx] = true; n_acc++; }
+                    }
+                    double w_sec = (n_acc > 1) ? (0.48 / (double)(n_acc - 1)) : 0.0;
+                    double w_weak = 0.65 / (double)(13 - n_acc);
+                    for (int j = 0; j < 13; j++) {
+                        if (j == 0) s += 0.40 * accent[j];
+                        else if (is_acc[j]) s += w_sec * accent[j];
+                        else s -= w_weak * accent[j];
+                    }
+                    if (s > ps) ps = s;
+                }
             } else if (m == 5) {
                 double s32 = 0.50 * accent[0] + 0.30 * accent[3] - 0.20 * (accent[1] + accent[2] + accent[4]);
                 double s23 = 0.50 * accent[0] + 0.30 * accent[2] - 0.20 * (accent[1] + accent[3] + accent[4]);
@@ -1932,8 +2045,8 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
         }
 
         double bonus = 0.0;
-        if (m == 6 && bpm >= 145.0) bonus += 0.10;
-        if (m == 6 && local_tr > 1.25f) bonus += 0.12;
+        if ((m == 6 || m == 9) && bpm >= 150.0) bonus += 0.16;
+        if (m == 6 && local_tr > 1.25f) bonus += 0.10;
         meter_score[ci] = ac_score + 0.45 * best_p_score + meter_prior[ci] + bonus;
         meter_phase[ci] = best_p;
         meter_split[ci] = best_split;
@@ -1942,7 +2055,7 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     int best_ci = 0;
     double best_sc = meter_score[0];
     double second_sc = -1e9;
-    for (int ci = 1; ci < 6; ci++) {
+    for (int ci = 1; ci < 8; ci++) {
         if (meter_score[ci] > best_sc) {
             second_sc = best_sc;
             best_sc = meter_score[ci];
@@ -1958,20 +2071,20 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
 
     /* Parsimony: prefer 3/4 over two merged bars as 6/8 at moderate/slow non-triplet tempos */
     if (chosen_m == 6 && bpm < 140.0 && local_tr <= 1.25f &&
-        meter_ac_m[0] >= meter_ac_m[3] * 0.98) {
+        meter_ac_m[0] >= meter_ac_m[3] * 0.92) {
         chosen_m = 3;
         chosen_phase = meter_phase[0];
         chosen_split = 3;
         best_sc = meter_score[0];
         second_sc = -1e9;
-        for (int ci = 1; ci < 6; ci++) {
+        for (int ci = 1; ci < 8; ci++) {
             if (ci == 3) continue;
             if (meter_score[ci] > second_sc) second_sc = meter_score[ci];
         }
     }
 
-    /* Parsimony: prefer 3/4 over 9/8 unless 9-beat lag is clearly stronger than 3-beat lag */
-    if (chosen_m == 9 && meter_ac_m[0] >= meter_ac_m[5] * 0.92) {
+    /* Parsimony: prefer 3/4 over 9/8 at slower tempos unless 9-beat lag clearly dominates */
+    if (chosen_m == 9 && bpm < 155.0 && meter_ac_m[0] >= meter_ac_m[5] * 0.95) {
         chosen_m = 3;
         chosen_phase = meter_phase[0];
         chosen_split = 3;
@@ -1979,7 +2092,8 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     }
 
     res.sig_num = chosen_m;
-    res.sig_den = (chosen_m == 6 || chosen_m == 7 || chosen_m == 9) ? 8 : 4;
+    res.sig_den = (chosen_m == 6 || chosen_m == 7 || chosen_m == 9 ||
+                   chosen_m == 11 || chosen_m == 13) ? 8 : 4;
     res.is_compound = (chosen_m == 6 || chosen_m == 9);
     res.is_dotted_q_68 = false;
     res.split_first = chosen_split;
@@ -2021,9 +2135,9 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
 static void build_segment_info_from_meter(SRTempoInfo *info, double bpm, double abs_offset,
                                           float bpm_conf, const SRBeatFeatures *bf,
                                           int k0, const SRMeterResult *mr) {
-    double spb = 60.0 / bpm;
-    double bar_period = mr->is_dotted_q_68 ? (2.0 * spb) : ((double)mr->sig_num * spb);
-    double db_abs = bf->first_beat_sec + (double)(k0 + mr->downbeat_phase) * spb;
+    double step_spb = bf->spb;
+    double bar_period = mr->is_dotted_q_68 ? (2.0 * step_spb) : ((double)mr->sig_num * step_spb);
+    double db_abs = bf->first_beat_sec + (double)(k0 + mr->downbeat_phase) * step_spb;
 
     info->valid = true;
     info->bpm = bpm;
@@ -2035,15 +2149,270 @@ static void build_segment_info_from_meter(SRTempoInfo *info, double bpm, double 
     populate_meter_metadata(info, mr->sig_num, mr->sig_den, mr->is_compound, mr->split_first);
 }
 
+/* Detect odd-/8 meters (5/8, 7/8, 9/8, 11/8, 13/8) on the eighth-note sub-beat grid (spb / 2) */
+static bool try_detect_subbeat_odd_meter(const float *samples, int num_frames, int samplerate,
+                                         const SRHopFeatures *hf,
+                                         double run_t0, double run_t1,
+                                         double bpm, double abs_offset,
+                                         SRBeatFeatures *out_bf8, SRMeterResult *out_mr) {
+    memset(out_bf8, 0, sizeof(*out_bf8));
+    memset(out_mr, 0, sizeof(*out_mr));
+    if (bpm > 145.0) return false;
+
+    if (!extract_beat_features(samples, num_frames, samplerate, hf,
+                               run_t0, run_t1, bpm * 2.0, abs_offset, out_bf8)) {
+        return false;
+    }
+
+    int n = out_bf8->num_beats;
+    if (n < 48) {
+        beat_features_free(out_bf8);
+        return false;
+    }
+
+    float *low = malloc((size_t)n * sizeof(float));
+    float *mid = malloc((size_t)n * sizeof(float));
+    float *odf = malloc((size_t)n * sizeof(float));
+    float *harm = malloc((size_t)n * sizeof(float));
+    if (!low || !mid || !odf || !harm) {
+        free(low); free(mid); free(odf); free(harm);
+        beat_features_free(out_bf8);
+        return false;
+    }
+
+    memcpy(low, out_bf8->low, (size_t)n * sizeof(float));
+    memcpy(mid, out_bf8->mid, (size_t)n * sizeof(float));
+    memcpy(odf, out_bf8->odf, (size_t)n * sizeof(float));
+    memcpy(harm, out_bf8->harm, (size_t)n * sizeof(float));
+    const float (*chroma)[12] = out_bf8->chroma;
+
+    local_rms_normalize(low, n, 24);
+    local_rms_normalize(mid, n, 24);
+    local_rms_normalize(odf, n, 24);
+    zscore_normalize(low, n);
+    zscore_normalize(mid, n);
+    zscore_normalize(odf, n);
+    zscore_normalize(harm, n);
+
+    double ac_m[15] = {0};
+    double ac_2m[15] = {0};
+    double sc[15];
+    for (int i = 0; i < 15; i++) sc[i] = -1e9;
+
+    for (int m = 5; m <= 14; m++) {
+        double a1 = 0.28 * scalar_autocorr(low, n, m) +
+                    0.22 * scalar_autocorr(mid, n, m) +
+                    0.15 * scalar_autocorr(odf, n, m) +
+                    0.15 * scalar_autocorr(harm, n, m) +
+                    0.20 * chroma_autocorr(chroma, n, m);
+        ac_m[m] = a1;
+        if (n >= m * 2 + 4) {
+            double a2 = 0.28 * scalar_autocorr(low, n, m * 2) +
+                        0.22 * scalar_autocorr(mid, n, m * 2) +
+                        0.15 * scalar_autocorr(odf, n, m * 2) +
+                        0.15 * scalar_autocorr(harm, n, m * 2) +
+                        0.20 * chroma_autocorr(chroma, n, m * 2);
+            ac_2m[m] = a2;
+            sc[m] = 0.50 * a1 + 0.50 * a2;
+        } else {
+            ac_2m[m] = a1;
+            sc[m] = a1;
+        }
+    }
+
+    static const int even_ms[5] = { 6, 8, 10, 12, 14 };
+    static const int odd_ms[5] = { 5, 7, 9, 11, 13 };
+    static const double tiny_prior[5] = { 0.0, 0.0, 0.0, 0.005, 0.010 };
+    int best_odd_m = -1;
+    double best_odd_sc = -1e9;
+    double best_nonmult_even_sc = -1e9;
+    for (int i = 0; i < 5; i++) {
+        int m = odd_ms[i];
+        double v = sc[m] - tiny_prior[i];
+        if (v > best_odd_sc) {
+            best_odd_sc = v;
+            best_odd_m = m;
+        }
+    }
+    if (best_odd_m > 0) {
+        for (int i = 0; i < 5; i++) {
+            int e = even_ms[i];
+            if (e == best_odd_m * 2) continue;
+            if (sc[e] > best_nonmult_even_sc) best_nonmult_even_sc = sc[e];
+        }
+    }
+
+    bool accepted = false;
+    if (best_odd_m > 0 &&
+        best_odd_sc > 0.08 &&
+        best_odd_sc > best_nonmult_even_sc + 0.06 &&
+        (ac_m[best_odd_m] > 0.02 || ac_2m[best_odd_m] > 0.18)) {
+        accepted = true;
+        if (best_odd_m == 5 && !(ac_m[5] >= ac_m[10] * 0.85 && ac_m[5] > 0.15)) accepted = false;
+        if (best_odd_m == 7 && !(ac_m[7] >= ac_m[14] * 0.85 && ac_m[7] > 0.15)) accepted = false;
+    }
+
+    if (!accepted) {
+        free(low); free(mid); free(odf); free(harm);
+        beat_features_free(out_bf8);
+        return false;
+    }
+
+    int m = best_odd_m;
+    double fold_low[16] = {0}, fold_odf[16] = {0}, fold_harm[16] = {0};
+    int fold_cnt[16] = {0};
+    for (int k = 0; k < n; k++) {
+        int r = k % m;
+        fold_low[r] += low[k];
+        fold_odf[r] += odf[k];
+        fold_harm[r] += harm[k];
+        fold_cnt[r]++;
+    }
+    for (int r = 0; r < m; r++) {
+        double inv = (fold_cnt[r] > 0) ? (1.0 / (double)fold_cnt[r]) : 0.0;
+        fold_low[r] *= inv;
+        fold_odf[r] *= inv;
+        fold_harm[r] *= inv;
+    }
+
+    double best_p_score = -1e9;
+    int best_p = 0;
+    int best_split = (m == 5) ? 3 : ((m == 7) ? 4 : 3);
+
+    for (int p0 = 0; p0 < m; p0++) {
+        double accent[16];
+        for (int j = 0; j < m; j++) {
+            int r = (p0 + j) % m;
+            accent[j] = 0.40 * fold_harm[r] + 0.35 * fold_low[r] + 0.25 * fold_odf[r];
+        }
+
+        double ps = -1e9;
+        int split = best_split;
+
+        if (m == 5) {
+            double s32 = 0.50 * accent[0] + 0.30 * accent[3] - 0.20 * (accent[1] + accent[2] + accent[4]);
+            double s23 = 0.50 * accent[0] + 0.30 * accent[2] - 0.20 * (accent[1] + accent[3] + accent[4]);
+            if (s23 > s32) { ps = s23; split = 2; }
+            else { ps = s32; split = 3; }
+        } else if (m == 7) {
+            double s43 = 0.48 * accent[0] + 0.28 * accent[4] -
+                         0.16 * (accent[1] + accent[2] + accent[3] + accent[5] + accent[6]);
+            double s34 = 0.48 * accent[0] + 0.28 * accent[3] -
+                         0.16 * (accent[1] + accent[2] + accent[4] + accent[5] + accent[6]);
+            if (s34 > s43) { ps = s34; split = 3; }
+            else { ps = s43; split = 4; }
+        } else if (m == 9) {
+            double s333 = 0.40 * accent[0] + 0.22 * accent[3] + 0.20 * accent[6] -
+                          0.14 * (accent[1] + accent[2] + accent[4] + accent[5] + accent[7] + accent[8]);
+            double s2223 = 0.40 * accent[0] + 0.18 * accent[2] + 0.16 * accent[4] + 0.18 * accent[6] -
+                           0.14 * (accent[1] + accent[3] + accent[5] + accent[7] + accent[8]);
+            double s3222 = 0.40 * accent[0] + 0.18 * accent[3] + 0.16 * accent[5] + 0.18 * accent[7] -
+                           0.14 * (accent[1] + accent[2] + accent[4] + accent[6] + accent[8]);
+            ps = s333;
+            if (s2223 > ps) ps = s2223;
+            if (s3222 > ps) ps = s3222;
+        } else if (m == 11) {
+            static const int g11[4][4] = {
+                { 0, 3, 6, 9 },
+                { 0, 3, 6, 8 },
+                { 0, 3, 5, 8 },
+                { 0, 4, 8, -1 }
+            };
+            for (int t = 0; t < 4; t++) {
+                bool is_acc[16] = { false };
+                double s = 0.0;
+                int n_acc = 0;
+                for (int g = 0; g < 4; g++) {
+                    int idx = g11[t][g];
+                    if (idx >= 0) { is_acc[idx] = true; n_acc++; }
+                }
+                double w_sec = (n_acc > 1) ? (0.48 / (double)(n_acc - 1)) : 0.0;
+                double w_weak = 0.65 / (double)(11 - n_acc);
+                for (int j = 0; j < 11; j++) {
+                    if (j == 0) s += 0.40 * accent[j];
+                    else if (is_acc[j]) s += w_sec * accent[j];
+                    else s -= w_weak * accent[j];
+                }
+                if (s > ps) ps = s;
+            }
+        } else if (m == 13) {
+            static const int g13[4][4] = {
+                { 0, 3, 6, 9 },
+                { 0, 4, 7, 10 },
+                { 0, 3, 6, 10 },
+                { 0, 4, 8, -1 }
+            };
+            for (int t = 0; t < 4; t++) {
+                bool is_acc[16] = { false };
+                double s = 0.0;
+                int n_acc = 0;
+                for (int g = 0; g < 4; g++) {
+                    int idx = g13[t][g];
+                    if (idx >= 0) { is_acc[idx] = true; n_acc++; }
+                }
+                double w_sec = (n_acc > 1) ? (0.48 / (double)(n_acc - 1)) : 0.0;
+                double w_weak = 0.65 / (double)(13 - n_acc);
+                for (int j = 0; j < 13; j++) {
+                    if (j == 0) s += 0.40 * accent[j];
+                    else if (is_acc[j]) s += w_sec * accent[j];
+                    else s -= w_weak * accent[j];
+                }
+                if (s > ps) ps = s;
+            }
+        }
+
+        if (ps > best_p_score) {
+            best_p_score = ps;
+            best_p = p0;
+            best_split = split;
+        }
+    }
+
+    out_mr->sig_num = m;
+    out_mr->sig_den = 8;
+    out_mr->is_compound = (m == 9);
+    out_mr->is_dotted_q_68 = false;
+    out_mr->split_first = best_split;
+    out_mr->downbeat_phase = best_p;
+    out_mr->confidence = (float)clampd(0.45 + (best_odd_sc - best_nonmult_even_sc) * 1.8, 0.45, 1.0);
+    out_mr->score = best_odd_sc;
+
+    free(low); free(mid); free(odf); free(harm);
+    return true;
+}
+
 /* Sub-stage B: responsive bar-length meter-change detection inside a duple run [run_k0, run_k1) */
-static bool append_duple_meter_run(const SRBeatFeatures *bf, int run_k0, int run_k1,
+static bool append_duple_meter_run(const float *samples, int num_frames, int samplerate,
+                                   const SRHopFeatures *hf,
+                                   const SRBeatFeatures *bf, int run_k0, int run_k1,
                                    double run_t0, double run_t1,
                                    double bpm, double abs_offset, float bpm_conf,
                                    SRTempoSegment **segs, int *seg_count, int *seg_cap) {
     int nb = run_k1 - run_k0;
     if (nb <= 0) return true;
 
-    if (nb < METER_MIN_TOTAL_BEATS) {
+    if (bpm <= 145.0 && nb >= 24) {
+        SRBeatFeatures bf8;
+        SRMeterResult mr8;
+        if (try_detect_subbeat_odd_meter(samples, num_frames, samplerate, hf,
+                                         run_t0, run_t1, bpm, abs_offset,
+                                         &bf8, &mr8)) {
+            SRTempoSegment seg;
+            memset(&seg, 0, sizeof(seg));
+            seg.start_sec = run_t0;
+            seg.end_sec = run_t1;
+            build_segment_info_from_meter(&seg.info, bpm, abs_offset, bpm_conf, &bf8, 0, &mr8);
+            beat_features_free(&bf8);
+            return map_push_segment(segs, seg_count, seg_cap, &seg);
+        }
+    }
+
+    int win_beats = (bpm >= 150.0) ? 36 : 24;
+    int step_beats = (bpm >= 150.0) ? 9 : 6;
+    int min_seg_beats = (bpm >= 150.0) ? 18 : 12;
+    int min_total_beats = win_beats + step_beats * 2;
+
+    if (nb < min_total_beats) {
         SRMeterResult mr = classify_meter_slice(bf, run_k0, run_k1, bpm);
         /* Already classified as duple by Viterbi; keep bar-length detection clean */
         if (mr.is_dotted_q_68) {
@@ -2057,7 +2426,7 @@ static bool append_duple_meter_run(const SRBeatFeatures *bf, int run_k0, int run
         return map_push_segment(segs, seg_count, seg_cap, &seg);
     }
 
-    int n_wins = (nb - METER_WIN_BEATS) / METER_STEP_BEATS + 1;
+    int n_wins = (nb - win_beats) / step_beats + 1;
     int *win_num = calloc((size_t)n_wins, sizeof(int));
     int *win_smooth = calloc((size_t)n_wins, sizeof(int));
     float *win_conf = calloc((size_t)n_wins, sizeof(float));
@@ -2073,8 +2442,8 @@ static bool append_duple_meter_run(const SRBeatFeatures *bf, int run_k0, int run
     }
 
     for (int w = 0; w < n_wins; w++) {
-        int k0 = run_k0 + w * METER_STEP_BEATS;
-        int k1 = k0 + METER_WIN_BEATS;
+        int k0 = run_k0 + w * step_beats;
+        int k1 = k0 + win_beats;
         if (k1 > run_k1) k1 = run_k1;
         SRMeterResult wr = classify_meter_slice(bf, k0, k1, bpm);
         if (wr.is_dotted_q_68) {
@@ -2112,9 +2481,9 @@ static bool append_duple_meter_run(const SRBeatFeatures *bf, int run_k0, int run
     if (ngrp >= 2) {
         int valid_grps = 0;
         for (int g = 0; g < ngrp; g++) {
-            int k0 = (g == 0) ? 0 : (grp_start[g] * METER_STEP_BEATS + METER_WIN_BEATS / 2);
-            int k1 = (g == ngrp - 1) ? nb : (grp_end[g] * METER_STEP_BEATS + METER_WIN_BEATS / 2);
-            if (k1 - k0 < METER_MIN_SEG_BEATS) continue;
+            int k0 = (g == 0) ? 0 : (grp_start[g] * step_beats + win_beats / 2);
+            int k1 = (g == ngrp - 1) ? nb : (grp_end[g] * step_beats + win_beats / 2);
+            if (k1 - k0 < min_seg_beats) continue;
             float avg_c = 0.0f;
             for (int w = grp_start[g]; w < grp_end[g]; w++) avg_c += win_conf[w];
             avg_c /= (float)(grp_end[g] - grp_start[g]);
@@ -2139,7 +2508,7 @@ static bool append_duple_meter_run(const SRBeatFeatures *bf, int run_k0, int run
         int prev_rel = 0;
         for (int g = 0; g < ngrp; g++) {
             int rel0 = prev_rel;
-            int rel1 = (g == ngrp - 1) ? nb : (grp_start[g + 1] * METER_STEP_BEATS + METER_WIN_BEATS / 2);
+            int rel1 = (g == ngrp - 1) ? nb : (grp_start[g + 1] * step_beats + win_beats / 2);
             if (rel1 <= rel0) continue;
             if (rel1 > nb) rel1 = nb;
             prev_rel = rel1;
@@ -2207,7 +2576,8 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
 
     int nb = bf.num_beats;
     if (nb < 16 || bpm > 175.0) {
-        bool ok = append_duple_meter_run(&bf, 0, nb, seg_start, seg_end,
+        bool ok = append_duple_meter_run(samples, num_frames, samplerate, hf,
+                                         &bf, 0, nb, seg_start, seg_end,
                                          bpm, abs_offset, bpm_conf,
                                          segs, seg_count, seg_cap);
         beat_features_free(&bf);
@@ -2226,7 +2596,8 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
     uint8_t *bp = calloc((size_t)nb * 2u, sizeof(uint8_t));
     if (!ll || !state || !bp) {
         free(ll); free(state); free(bp);
-        bool ok = append_duple_meter_run(&bf, 0, nb, seg_start, seg_end,
+        bool ok = append_duple_meter_run(samples, num_frames, samplerate, hf,
+                                         &bf, 0, nb, seg_start, seg_end,
                                          bpm, abs_offset, bpm_conf,
                                          segs, seg_count, seg_cap);
         beat_features_free(&bf);
@@ -2282,7 +2653,8 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
     int nruns = 0;
     if (!runs) {
         free(ll); free(state);
-        bool ok = append_duple_meter_run(&bf, 0, nb, seg_start, seg_end,
+        bool ok = append_duple_meter_run(samples, num_frames, samplerate, hf,
+                                         &bf, 0, nb, seg_start, seg_end,
                                          bpm, abs_offset, bpm_conf,
                                          segs, seg_count, seg_cap);
         beat_features_free(&bf);
@@ -2344,7 +2716,8 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
             float avg_tr = (dup_s > 1e-6) ? (float)(tri_s / dup_s) : 0.0f;
 
             if (tri_vs_beat < 0.18f || avg_tr <= 1.24f) {
-                ok = append_duple_meter_run(&bf, k0, k1, rt0, rt1,
+                ok = append_duple_meter_run(samples, num_frames, samplerate, hf,
+                                            &bf, k0, k1, rt0, rt1,
                                             bpm, abs_offset, bpm_conf,
                                             segs, seg_count, seg_cap);
                 continue;
@@ -2376,7 +2749,8 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
             build_segment_info_from_meter(&seg.info, bpm, abs_offset, bpm_conf, &bf, k0, &mr);
             ok = map_push_segment(segs, seg_count, seg_cap, &seg);
         } else {
-            ok = append_duple_meter_run(&bf, k0, k1, rt0, rt1,
+            ok = append_duple_meter_run(samples, num_frames, samplerate, hf,
+                                        &bf, k0, k1, rt0, rt1,
                                         bpm, abs_offset, bpm_conf,
                                         segs, seg_count, seg_cap);
         }
@@ -2470,9 +2844,11 @@ bool sr_tempo_map_analyze_pcm(const float *mono_samples, int num_frames,
         return false;
     }
 
-    /* Pass 2: Variable-BPM sliding window detection */
+    /* Pass 2: Variable-BPM sliding window detection (skip quiet intros/outros) */
+    float ref_rms_db = compute_ref_rms_db(mono_samples, num_frames, sample_rate);
     SRBpmRegion *regions = NULL;
-    int num_regions = detect_bpm_regions(onsets.data, onsets.count,
+    int num_regions = detect_bpm_regions(mono_samples, ref_rms_db,
+                                         onsets.data, onsets.count,
                                          num_frames, sample_rate,
                                          global_bpm, &regions);
 
@@ -2550,7 +2926,7 @@ bool sr_tempo_map_analyze_pcm(const float *mono_samples, int num_frames,
     out_map->duration_sec = duration_sec;
     out_map->min_bpm = segs[0].info.bpm;
     out_map->max_bpm = segs[0].info.bpm;
-    out_map->ref_rms_db = compute_ref_rms_db(mono_samples, num_frames, sample_rate);
+    out_map->ref_rms_db = ref_rms_db;
     for (int i = 1; i < seg_count; i++) {
         if (segs[i].info.bpm < out_map->min_bpm) out_map->min_bpm = segs[i].info.bpm;
         if (segs[i].info.bpm > out_map->max_bpm) out_map->max_bpm = segs[i].info.bpm;

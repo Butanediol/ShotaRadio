@@ -12,7 +12,7 @@
 
 #include <stdbool.h>
 
-#define SR_TEMPO_MAX_BEATS_PER_BAR 12
+#define SR_TEMPO_MAX_BEATS_PER_BAR 16
 
 typedef struct SRTempoInfo {
     bool valid;
@@ -25,7 +25,7 @@ typedef struct SRTempoInfo {
     float confidence;                               /* BPM detection confidence (0.0 - 1.0) */
 
     /* Time signature & metrical grouping */
-    int time_sig_num;                               /* e.g. 4, 3, 6, 5, 7, 9 */
+    int time_sig_num;                               /* e.g. 4, 3, 6, 5, 7, 9, 11, 13 */
     int time_sig_den;                               /* 4 or 8 */
     int beats_per_bar;                              /* Visual cell count (<= SR_TEMPO_MAX_BEATS_PER_BAR) */
     bool is_compound;                               /* true for compound meters (e.g. 6/8, 9/8) */

@@ -1669,6 +1669,12 @@ SRRenderer *sr_renderer_create(int width, int height,
     build_time_atlas(renderer);
     build_hud_atlas(renderer);
 
+    renderer->tempo_last_seg_idx = -1;
+    renderer->tempo_last_active = -1;
+    renderer->tempo_last_n = 0;
+    renderer->tempo_last_pos_sec = -1.0;
+    memset(renderer->tempo_bar_peak, 0, sizeof(renderer->tempo_bar_peak));
+
     SR_LOG_DEBUG("Created renderer: %dx%d", width, height);
 
     return renderer;
@@ -1891,6 +1897,11 @@ void sr_renderer_set_tempo_map(SRRenderer *renderer, const SRTempoMap *map) {
     if (map && map->valid && map->count > 0) {
         sr_tempo_map_copy(&renderer->tempo_map, map);
     }
+    renderer->tempo_last_seg_idx = -1;
+    renderer->tempo_last_active = -1;
+    renderer->tempo_last_n = 0;
+    renderer->tempo_last_pos_sec = -1.0;
+    memset(renderer->tempo_bar_peak, 0, sizeof(renderer->tempo_bar_peak));
     renderer->cache_valid = false;
 }
 
@@ -2143,33 +2154,34 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
     /* Draw minimal bouncing beat bars in spectrogram header right beside the chromagram */
     if (renderer->tempo_visible && renderer->spec_hdr_visible &&
         renderer->tempo_map.valid && renderer->tempo_map.count > 0) {
+        int seg_idx = -1;
         const SRTempoSegment *seg = sr_tempo_map_segment_at(
-            &renderer->tempo_map, renderer->tempo_position_sec, NULL);
+            &renderer->tempo_map, renderer->tempo_position_sec, &seg_idx);
         if (seg && seg->info.valid && seg->info.beats_per_bar >= 2 &&
             seg->info.bar_period_sec > 0.05) {
             const SRTempoInfo *tp = &seg->info;
             int n = tp->beats_per_bar;
             if (n > SR_TEMPO_MAX_BEATS_PER_BAR) n = SR_TEMPO_MAX_BEATS_PER_BAR;
 
-            int num_groups = (tp->group_count >= 1 && tp->group_count <= 4) ? tp->group_count : 1;
-            int num_group_gaps = num_groups - 1;
             int avail_w = renderer->tempo_anchor_right_x - renderer->tempo_min_x;
-            int bar_w = clampi(renderer->chroma_bar_w + 2, 8, 26);
-            int gap_unit = clampi(renderer->chroma_bar_gap + 1, 3, 10);
-            int gap_group = gap_unit * 2 + 3;
-            int total_gaps = (n - 1 - num_group_gaps) * gap_unit + num_group_gaps * gap_group;
+            int bar_w = (n >= 9)
+                ? clampi(renderer->chroma_bar_w, 6, 18)
+                : clampi(renderer->chroma_bar_w + 2, 8, 26);
+            int gap_unit = (n >= 9)
+                ? clampi(renderer->chroma_bar_gap, 2, 6)
+                : clampi(renderer->chroma_bar_gap + 1, 3, 10);
+            int total_gaps = (n - 1) * gap_unit;
             int total_w = n * bar_w + total_gaps;
 
             if (total_w > avail_w && avail_w > 0) {
-                gap_unit = clampi(gap_unit - 1, 2, 8);
-                gap_group = gap_unit * 2 + 2;
-                total_gaps = (n - 1 - num_group_gaps) * gap_unit + num_group_gaps * gap_group;
-                bar_w = clampi((avail_w - total_gaps) / n, 4, bar_w);
+                gap_unit = clampi(gap_unit - 1, 1, 6);
+                total_gaps = (n - 1) * gap_unit;
+                bar_w = clampi((avail_w - total_gaps) / n, 3, bar_w);
                 total_w = n * bar_w + total_gaps;
             }
 
             int origin_x = renderer->tempo_anchor_right_x - total_w;
-            if (origin_x >= renderer->tempo_min_x && bar_w >= 4) {
+            if (origin_x >= renderer->tempo_min_x && bar_w >= 3) {
                 int baseline_y = renderer->tempo_baseline_y;
                 int max_h = renderer->tempo_max_h;
                 double pos_sec = renderer->tempo_position_sec;
@@ -2190,26 +2202,49 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 double cell_pos = bar_phase * (double)n;
                 int active = clampi((int)floor(cell_pos), 0, n - 1);
                 float beat_frac = clampf((float)(cell_pos - (double)active), 0.0f, 1.0f);
-                double beat_step_sec = tp->bar_period_sec / (double)n;
+
+                /* Latch each bar's peak loudness at the moment it fires */
+                if (seg_idx != renderer->tempo_last_seg_idx ||
+                    n != renderer->tempo_last_n ||
+                    pos_sec < renderer->tempo_last_pos_sec - 0.1) {
+                    memset(renderer->tempo_bar_peak, 0, sizeof(renderer->tempo_bar_peak));
+                    renderer->tempo_last_active = -1;
+                }
+                if (active != renderer->tempo_last_active) {
+                    if (renderer->tempo_last_active >= 0 &&
+                        (pos_sec - renderer->tempo_last_pos_sec) < tp->bar_period_sec) {
+                        int k = (renderer->tempo_last_active + 1) % n;
+                        while (k != active) {
+                            renderer->tempo_bar_peak[k] = loud_scale;
+                            k = (k + 1) % n;
+                        }
+                    }
+                    renderer->tempo_bar_peak[active] = loud_scale;
+                    renderer->tempo_last_active = active;
+                } else if (beat_frac < 0.28f && loud_scale > renderer->tempo_bar_peak[active]) {
+                    /* Peak-hold upward during the attack transient (45ms loudness envelope) */
+                    renderer->tempo_bar_peak[active] = loud_scale;
+                }
+                renderer->tempo_last_seg_idx = seg_idx;
+                renderer->tempo_last_n = n;
+                renderer->tempo_last_pos_sec = pos_sec;
 
                 uint32_t c_sp_mid = renderer->colors.spectrum;
                 uint32_t c_sp_top = renderer->colors.spectrum_peak;
                 uint32_t pk_rgb = c_sp_top & 0x00FFFFFFu;
 
                 int cx_cur = origin_x;
-                int g_idx = 0;
-                int g_rem = (tp->group_sizes[0] > 0) ? tp->group_sizes[0] : n;
 
                 for (int i = 0; i < n; i++) {
                     bool is_downbeat = (i == 0);
                     float age_beats = (i == active)
                         ? beat_frac
                         : ((float)((active - i + n) % n) + beat_frac);
-                    float dt_hit = age_beats * (float)beat_step_sec;
-
+                    float cycle_u = clampf(2.0f * age_beats / (float)n, 0.0f, 1.0f);
                     float rise = 1.0f - expf(-age_beats * 42.0f);
-                    float decay = expf(-dt_hit * 3.1f) * (0.35f + 0.65f * expf(-age_beats * 0.95f));
-                    float h_norm = clampf(rise * decay * loud_scale, 0.0f, 1.0f);
+                    float decay = powf(1.0f - cycle_u, 1.65f);
+                    float bar_peak = renderer->tempo_bar_peak[i];
+                    float h_norm = clampf(rise * decay * bar_peak, 0.0f, 1.0f);
                     int bar_h = clampi((int)(h_norm * (float)max_h + 0.5f), 2, max_h);
                     int top_y = baseline_y - bar_h;
 
@@ -2244,23 +2279,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                         }
                     }
 
-                    /* Beat-1 underline pip matching chromagram's key_root underline pip */
-                    if (is_downbeat) {
-                        fill_rect_blend(fb, cx_cur, baseline_y + 2, bar_w, 2,
-                                        pk_rgb | (active == 0 ? 0xF8000000u : 0xB8000000u), false);
-                    }
-
-                    cx_cur += bar_w;
-                    if (i < n - 1) {
-                        g_rem--;
-                        if (g_rem <= 0 && g_idx + 1 < num_groups) {
-                            cx_cur += gap_group;
-                            g_idx++;
-                            g_rem = (tp->group_sizes[g_idx] > 0) ? tp->group_sizes[g_idx] : (n - i - 1);
-                        } else {
-                            cx_cur += gap_unit;
-                        }
-                    }
+                    cx_cur += bar_w + gap_unit;
                 }
             }
         }
