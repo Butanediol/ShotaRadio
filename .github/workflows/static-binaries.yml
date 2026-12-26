@@ -45,7 +45,9 @@ jobs:
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake ninja pkg-config fftw freetype
+        run: |
+          brew install cmake ninja pkg-config fftw freetype
+          brew install --cask font-noto-sans-sc
 
       - name: Build static FFmpeg on Linux
         if: runner.os == 'Linux'

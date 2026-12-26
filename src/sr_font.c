@@ -215,18 +215,51 @@ static SRFontFace *system_default(SRFonts *fonts) {
     return fonts->ui ? load_ct_face(fonts, fonts->ui, 0) : NULL;
 }
 
+/* A cascade match can point to an unavailable asset. Ask CoreText for
+ * installed alternatives and let FreeType verify the actual file coverage. */
+static SRFontFace *match_installed_face(SRFonts *fonts, int cp) {
+    CFCharacterSetRef chars = CFCharacterSetCreateWithCharactersInRange(NULL, CFRangeMake(cp, 1));
+    if (!chars) return NULL;
+    const void *keys[] = {kCTFontCharacterSetAttribute};
+    const void *values[] = {chars};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(chars);
+    CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes(attrs);
+    CFRelease(attrs);
+    CFSetRef required = CFSetCreate(NULL, keys, 1, &kCFTypeSetCallBacks);
+    CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(query, required);
+    CFRelease(required);
+    CFRelease(query);
+    if (!matches) return NULL;
+    SRFontFace *face = NULL;
+    for (CFIndex i = 0, n = CFArrayGetCount(matches); i < n && !face; ++i) {
+        CTFontDescriptorRef desc = CFArrayGetValueAtIndex(matches, i);
+        CTFontRef font = CTFontCreateWithFontDescriptor(desc, 0, NULL);
+        if (!font) continue;
+        face = load_ct_face(fonts, font, cp);
+        CFRelease(font);
+    }
+    CFRelease(matches);
+    return face;
+}
+
 static SRFontFace *system_match(SRFonts *fonts, int cp) {
-    if (!fonts->ui) return NULL;
-    UniChar chars[2] = {(UniChar)cp};
-    bool pair = CFStringGetSurrogatePairForLongCharacter(cp, chars);
-    CFStringRef text = CFStringCreateWithCharacters(NULL, chars, pair ? 2 : 1);
+    if ((unsigned)cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return NULL;
+    if (!fonts->ui) return match_installed_face(fonts, cp);
+    UniChar chars[2];
+    if (cp <= 0xFFFF) chars[0] = (UniChar)cp;
+    else CFStringGetSurrogatePairForLongCharacter(cp, chars);
+    CFStringRef text = CFStringCreateWithCharacters(NULL, chars, cp <= 0xFFFF ? 1 : 2);
     if (!text) return NULL;
     CTFontRef font = CTFontCreateForString(fonts->ui, text, CFRangeMake(0, CFStringGetLength(text)));
     CFRelease(text);
-    if (!font) return NULL;
-    SRFontFace *face = load_ct_face(fonts, font, cp);
-    CFRelease(font);
-    return face;
+    SRFontFace *face = NULL;
+    if (font) {
+        face = load_ct_face(fonts, font, cp);
+        CFRelease(font);
+    }
+    return face ? face : match_installed_face(fonts, cp);
 }
 #else
 static SRFontFace *system_match(SRFonts *fonts, int cp) {
