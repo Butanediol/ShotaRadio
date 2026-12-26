@@ -161,6 +161,8 @@ jobs:
             --with-png=yes
           make -j"$(nproc)"
           make install
+          sed -i "s|${temp_dir}|$(cygpath -m "$temp_dir")|g" \
+            "$temp_dir/freetype-static/lib/pkgconfig/freetype2.pc"
 
       - name: Configure Linux build
         if: runner.os == 'Linux'
