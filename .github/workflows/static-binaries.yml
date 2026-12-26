@@ -38,11 +38,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
-            cmake ninja-build pkg-config libfftw3-dev nasm
+            cmake ninja-build pkg-config libfftw3-dev nasm \
+            libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev \
+            libbrotli-dev libbz2-dev libexpat1-dev fontconfig \
+            fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake ninja pkg-config fftw
+        run: brew install cmake ninja pkg-config fftw freetype
 
       - name: Build static FFmpeg on Linux
         if: runner.os == 'Linux'
@@ -107,6 +110,8 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-fftw
             mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zlib
 
       - name: Build static FFmpeg on Windows
         if: runner.os == 'Windows'
@@ -133,6 +138,28 @@ jobs:
           make -j"$(nproc)"
           make install
 
+      - name: Build static FreeType on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          freetype_version=2.13.3
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          curl --fail --location --silent --show-error \
+            "https://download.savannah.gnu.org/releases/freetype/freetype-${freetype_version}.tar.xz" \
+            | tar -xJ -C "$temp_dir"
+          cd "$temp_dir/freetype-${freetype_version}"
+          ./configure \
+            --prefix="$temp_dir/freetype-static" \
+            --disable-shared \
+            --enable-static \
+            --without-harfbuzz \
+            --without-bzip2 \
+            --without-brotli \
+            --with-zlib=yes \
+            --with-png=yes
+          make -j"$(nproc)"
+          make install
+
       - name: Configure Linux build
         if: runner.os == 'Linux'
         run: |
@@ -140,6 +167,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DSHOTARADIO_BUILD_SHARED=OFF \
             -DSHOTARADIO_BUILD_EXAMPLES=OFF \
+            -DSHOTARADIO_BUILD_TESTS=ON \
             -DSHOTARADIO_STATIC_DEPS=ON \
             -DCMAKE_EXE_LINKER_FLAGS="-static"
 
@@ -150,6 +178,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DSHOTARADIO_BUILD_SHARED=OFF \
             -DSHOTARADIO_BUILD_EXAMPLES=OFF \
+            -DSHOTARADIO_BUILD_TESTS=ON \
             -DSHOTARADIO_STATIC_DEPS=ON \
             -DCMAKE_EXE_LINKER_FLAGS="-L$(brew --prefix)/lib"
 
@@ -157,11 +186,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          export PKG_CONFIG_PATH="$(cygpath -u "$RUNNER_TEMP")/ffmpeg-static/lib/pkgconfig:/ucrt64/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$(cygpath -u "$RUNNER_TEMP")/freetype-static/lib/pkgconfig:$(cygpath -u "$RUNNER_TEMP")/ffmpeg-static/lib/pkgconfig:/ucrt64/lib/pkgconfig"
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSHOTARADIO_BUILD_SHARED=OFF \
             -DSHOTARADIO_BUILD_EXAMPLES=OFF \
+            -DSHOTARADIO_BUILD_TESTS=ON \
             -DSHOTARADIO_STATIC_DEPS=ON \
             -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++"
 
@@ -173,6 +203,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: cmake --build build --parallel
+
+      - name: Test Linux
+        if: runner.os == 'Linux'
+        env:
+          SR_TEST_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          SR_TEST_REQUIRE_CJK: "1"
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test macOS
+        if: runner.os == 'macOS'
+        env:
+          SR_TEST_FONT: /System/Library/Fonts/Supplemental/Arial.ttf
+          SR_TEST_REQUIRE_CJK: "1"
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          SR_TEST_FONT: C:/Windows/Fonts/arial.ttf
+        run: ctest --test-dir build --output-on-failure
 
       - name: Verify Linux dependencies
         if: runner.os == 'Linux'
