@@ -30,15 +30,7 @@ typedef struct SRBarRowShade {
     uint8_t alpha;   /* base row alpha 190..248 */
 } SRBarRowShade;
 
-/* Baked row bitmap for crisp single-line rendering and shutter transitions */
-typedef struct SRLyricRowBitmap {
-    uint8_t *bmp;
-    int w;
-    int h;
-    int ink_w;
-} SRLyricRowBitmap;
-
-/* Baked word bitmap for crisp word-by-word onset snap-in */
+/* Baked token (CJK char or Western word) for onset snap-in & vocal vertical float */
 typedef struct SRLyricWordBitmap {
     uint8_t *bmp;
     int w;
@@ -49,20 +41,22 @@ typedef struct SRLyricWordBitmap {
     int advance_w;
     int64_t start_ms;
     int64_t end_ms;
+    float float_amp;     /* 0.0 if anchored, 0.72..1.00 if buoyant */
+    float float_dir;     /* -1.0 (float up) or +1.0 (float down) */
+    float float_phase;   /* Per-token phase offset (rad) */
+    float float_speed;   /* Per-token phase rate multiplier */
 } SRLyricWordBitmap;
 
 /* Per-line dynamically sized & lazily baked visual cache */
 typedef struct SRLyricVisualLine {
     bool baked;
+    bool is_word_sync;
     float font_px;
     int line_h;
     int ascent;
     int row_gap;
     int row_count;
     int total_h;
-
-    SRLyricRowBitmap *rows;
-    int row_baked_count;
 
     SRLyricWordBitmap *words;
     int word_baked_count;
@@ -217,6 +211,7 @@ typedef struct SRRenderer {
     int lyrics_folio_bottom;
     int lyrics_stage_y;
     int lyrics_stage_h;
+    int lyrics_baseline_y;
     int lyrics_text_x;
     int lyrics_text_w;
     int lyrics_cached_text_w;
@@ -226,10 +221,9 @@ typedef struct SRRenderer {
     int lyrics_prev_idx;
     double lyrics_trans_start_ms;
     bool lyrics_state_init;
-    float lyrics_env_low;
+    float lyrics_env_vocal;
+    float lyrics_vocal_phase;
     float lyrics_env_prism;
-    float lyrics_env_punch;
-    float lyrics_wave_phase;
 } SRRenderer;
 
 /**

@@ -273,6 +273,10 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     spectrum->bar_ema_db = calloc(nb, sizeof(float));
     spectrum->bar_tonality = calloc(nb, sizeof(float));
     spectrum->bar_q = calloc(nb, sizeof(float));
+    spectrum->side_history = calloc((size_t)fft_size, sizeof(float));
+    spectrum->side_magnitude = calloc((size_t)(fft_size / 2 + 1), sizeof(float));
+    spectrum->bar_center = calloc(nb, sizeof(float));
+    spectrum->bar_vocal_ema = calloc(nb, sizeof(float));
 
     if (!spectrum->magnitude || !spectrum->bar_smoothed || !spectrum->bar_temp ||
         !spectrum->bars || !spectrum->bar_bin_lo || !spectrum->bar_bin_hi ||
@@ -283,7 +287,9 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
         !spectrum->bar_sustain || !spectrum->bar_broadband ||
         !spectrum->bar_perc_score || !spectrum->bar_harm_score ||
         !spectrum->bar_bark || !spectrum->mask_kernel ||
-        !spectrum->bar_ema_db || !spectrum->bar_tonality || !spectrum->bar_q) {
+        !spectrum->bar_ema_db || !spectrum->bar_tonality || !spectrum->bar_q ||
+        !spectrum->side_history || !spectrum->side_magnitude || !spectrum->bar_center ||
+        !spectrum->bar_vocal_ema) {
         sr_set_error("Failed to allocate spectrum arrays");
         sr_spectrum_destroy(spectrum);
         return NULL;
@@ -291,7 +297,13 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
 
     for (int i = 0; i < num_bars; i++) {
         spectrum->bar_ema_db[i] = spectrum->min_db;
+        spectrum->bar_center[i] = 1.0f;
     }
+    spectrum->vocal_floor = 0.0f;
+    spectrum->vocal_floor_init = false;
+    spectrum->vocal_env_fast = 0.0f;
+    spectrum->vocal_env_slow = 0.0f;
+    spectrum->vocal_flux_floor = 0.0f;
     spectrum->bg_floor_db = spectrum->min_db;
     spectrum->bg_floor_init = false;
 
@@ -365,6 +377,10 @@ void sr_spectrum_destroy(SRSpectrum *spectrum) {
     free(spectrum->bar_ema_db);
     free(spectrum->bar_tonality);
     free(spectrum->bar_q);
+    free(spectrum->side_history);
+    free(spectrum->side_magnitude);
+    free(spectrum->bar_center);
+    free(spectrum->bar_vocal_ema);
 
     free(spectrum);
 }
@@ -423,6 +439,11 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
         memmove(spectrum->history,
                 spectrum->history + copy_frames,
                 (size_t)(spectrum->fft_size - copy_frames) * sizeof(float));
+        if (channels >= 2) {
+            memmove(spectrum->side_history,
+                    spectrum->side_history + copy_frames,
+                    (size_t)(spectrum->fft_size - copy_frames) * sizeof(float));
+        }
     }
     for (int i = 0; i < copy_frames; i++) {
         const float *frame = samples + i * channels;
@@ -432,6 +453,10 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
         }
         mono /= (float)channels;
         spectrum->history[spectrum->fft_size - copy_frames + i] = mono;
+        if (channels >= 2) {
+            spectrum->side_history[spectrum->fft_size - copy_frames + i] =
+                0.5f * (frame[0] - frame[1]);
+        }
     }
     spectrum->history_filled += copy_frames;
     if (spectrum->history_filled > spectrum->fft_size) {
@@ -455,6 +480,19 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
         float re = spectrum->fft_output[i][0];
         float im = spectrum->fft_output[i][1];
         spectrum->magnitude[i] = sqrtf(re * re + im * im) * mag_scale;
+    }
+
+    /* Stereo side-channel FFT for center-focused vocal isolation */
+    if (channels >= 2) {
+        for (int i = 0; i < spectrum->fft_size; i++) {
+            spectrum->fft_input[i] = spectrum->side_history[i] * spectrum->window[i];
+        }
+        fftwf_execute(spectrum->fft_plan);
+        for (int i = 0; i < num_bins; i++) {
+            float re = spectrum->fft_output[i][0];
+            float im = spectrum->fft_output[i][1];
+            spectrum->side_magnitude[i] = sqrtf(re * re + im * im) * mag_scale;
+        }
     }
 
     /* Frame delta time & FPS-independent smoothing factors */
@@ -515,6 +553,50 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
                    spectrum->bar_eq_db[bar];
         raw_db[bar] = db;
         x[bar] = clampf_fft((db - spectrum->min_db) / db_range, 0.0f, 1.0f);
+
+        /* Per-bar center-focus weight for stereo vocal isolation */
+        spectrum->bar_center[bar] = 1.0f;
+        if (channels >= 2 &&
+            spectrum->bar_freq[bar] >= 200.0f &&
+            spectrum->bar_freq[bar] <= 4600.0f) {
+            float mid_p = 0.0f;
+            float side_p = 0.0f;
+            if (span < 1.0f) {
+                float fbin_mid = 0.5f * (lo + hi);
+                int idx0 = (int)floorf(fbin_mid);
+                int idx1 = idx0 + 1;
+                if (idx0 < 1) idx0 = 1;
+                if (idx0 > max_bin) idx0 = max_bin;
+                if (idx1 > max_bin) idx1 = max_bin;
+                float frac = fbin_mid - floorf(fbin_mid);
+                float mm = spectrum->magnitude[idx0] * (1.0f - frac) +
+                           spectrum->magnitude[idx1] * frac;
+                float sm = spectrum->side_magnitude[idx0] * (1.0f - frac) +
+                           spectrum->side_magnitude[idx1] * frac;
+                mid_p = mm * mm;
+                side_p = sm * sm;
+            } else {
+                int k_start = (int)floorf(lo);
+                int k_end = (int)ceilf(hi) - 1;
+                if (k_start < 1) k_start = 1;
+                if (k_end > max_bin) k_end = max_bin;
+                for (int k = k_start; k <= k_end; k++) {
+                    float bin_a = (float)k;
+                    float bin_b = (float)(k + 1);
+                    float ov_lo = (lo > bin_a) ? lo : bin_a;
+                    float ov_hi = (hi < bin_b) ? hi : bin_b;
+                    float w = ov_hi - ov_lo;
+                    if (w <= 0.0f) continue;
+                    float mm = spectrum->magnitude[k];
+                    float sm = spectrum->side_magnitude[k];
+                    mid_p += w * mm * mm;
+                    side_p += w * sm * sm;
+                }
+            }
+            float center_ratio = mid_p / (mid_p + side_p + 1e-12f);
+            float center_purity = clampf_fft((center_ratio - 0.52f) / 0.40f, 0.0f, 1.0f);
+            spectrum->bar_center[bar] = 0.14f + 0.86f * center_purity;
+        }
 
         if (spectrum->mode == SR_SPECTRUM_PSYCHOACOUSTIC) {
             /* Per-bar FFT spectral tonality (1 - SFM) over at least 5 bins centered on the bar */
@@ -641,6 +723,12 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
     float snare_hi_sum = 0.0f, snare_hi_w = 0.0f;
     float snare_lo_sum = 0.0f, snare_lo_w = 0.0f;
     float hats_sum = 0.0f, hats_w = 0.0f;
+    float vocal_sq_sum = 0.0f, vocal_w = 0.0f;
+    float vocal_top[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float syl_flux_sum = 0.0f, syl_flux_w = 0.0f;
+    float syl_energy_sum = 0.0f, syl_energy_w = 0.0f;
+    float syl_top[3] = { 0.0f, 0.0f, 0.0f };
+    float vocal_ema_a = expf(-dt / 0.085f);
 
     float best_val[5] = { -1.0f, -1.0f, -1.0f, -1.0f, -1.0f };
     int best_bar[5] = { 0, 0, 0, 0, 0 };
@@ -700,6 +788,44 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
             mid_sum[4] += b; mid_cnt[4]++;
             if (v > best_val[4]) { best_val[4] = v; best_bar[4] = b; }
         }
+        float w_voc = band_weight_log(f, 220.0f, 340.0f, 2800.0f, 4400.0f);
+        if (w_voc > 0.001f) {
+            float anti_perc = clampf_fft(1.0f - 0.85f * perc_score[b], 0.12f, 1.0f);
+            float noise_rej = clampf_fft(1.20f - 0.90f * broadband[b], 0.15f, 1.0f);
+            float tonality_w = (spectrum->mode == SR_SPECTRUM_PSYCHOACOUSTIC)
+                ? (clampf_fft((spectrum->bar_tonality[b] - 0.25f) / 0.45f, 0.08f, 1.0f) * noise_rej)
+                : noise_rej;
+            float v_inst = w_voc * spectrum->bar_center[b] * tonality_w * x[b];
+            float prev_v = spectrum->bar_vocal_ema[b];
+            spectrum->bar_vocal_ema[b] = v_inst * (1.0f - vocal_ema_a) + prev_v * vocal_ema_a;
+            float dv = v_inst - prev_v;
+            if (dv > 0.0f) {
+                syl_flux_sum += dv * dv;
+                syl_flux_w += w_voc;
+                if (dv > syl_top[2]) {
+                    syl_top[2] = dv;
+                    for (int k = 2; k > 0 && syl_top[k] > syl_top[k - 1]; k--) {
+                        float tmp = syl_top[k - 1];
+                        syl_top[k - 1] = syl_top[k];
+                        syl_top[k] = tmp;
+                    }
+                }
+            }
+            syl_energy_sum += v_inst * v_inst;
+            syl_energy_w += w_voc;
+            float harm_sal = clampf_fft(0.55f * sustain[b] + 1.50f * tonal[b] + 0.25f * x[b], 0.0f, 1.35f);
+            float v = w_voc * spectrum->bar_center[b] * anti_perc * tonality_w * harm_sal;
+            vocal_sq_sum += v * v;
+            vocal_w += w_voc;
+            if (v > vocal_top[3]) {
+                vocal_top[3] = v;
+                for (int k = 3; k > 0 && vocal_top[k] > vocal_top[k - 1]; k--) {
+                    float tmp = vocal_top[k - 1];
+                    vocal_top[k - 1] = vocal_top[k];
+                    vocal_top[k] = tmp;
+                }
+            }
+        }
     }
 
     float kick_raw = (kick_w > 0.0f) ? clampf_fft(kick_sum / kick_w, 0.0f, 1.0f) : 0.0f;
@@ -713,12 +839,54 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
     float snare_raw = clampf_fft(0.70f * snare_hi + 0.30f * snare_lo, 0.0f, 1.0f);
     float hats_raw = (hats_w > 0.0f) ? clampf_fft(hats_sum / hats_w, 0.0f, 1.0f) : 0.0f;
 
+    float vocal_rms = (vocal_w > 0.0f) ? sqrtf(vocal_sq_sum / vocal_w) : 0.0f;
+    float vocal_peak4 = 0.25f * (vocal_top[0] + vocal_top[1] + vocal_top[2] + vocal_top[3]);
+    float vocal_score = 0.58f * vocal_peak4 + 0.42f * vocal_rms;
+    float vocal_raw = clampf_fft((vocal_score - 0.14f) / 0.56f, 0.0f, 1.0f);
+    if (spectrum->hpss_count < 3) {
+        vocal_raw = 0.0f;
+    }
+
+    if (!spectrum->vocal_floor_init) {
+        spectrum->vocal_floor = vocal_raw;
+        spectrum->vocal_floor_init = true;
+    } else {
+        spectrum->vocal_floor = smooth_env(spectrum->vocal_floor, vocal_raw, dt, 1.60f, 0.85f);
+    }
+    float vocal_rel = clampf_fft((vocal_raw - spectrum->vocal_floor * 0.68f) / 0.44f, 0.0f, 1.0f);
+    float vocal_gate = clampf_fft(vocal_raw / 0.16f, 0.0f, 1.0f);
+    float vocal_dyn_raw = clampf_fft((0.48f * vocal_raw + 0.52f * vocal_rel) * vocal_gate, 0.0f, 1.0f);
+
     SRSpectrumElements *el = &spectrum->elements;
-    el->kick   = smooth_env(el->kick,   kick_raw,   dt, 0.015f, 0.140f);
-    el->bass   = smooth_env(el->bass,   bass_raw,   dt, 0.035f, 0.220f);
-    el->chords = smooth_env(el->chords, chords_raw, dt, 0.035f, 0.220f);
-    el->snare  = smooth_env(el->snare,  snare_raw,  dt, 0.015f, 0.140f);
-    el->hats   = smooth_env(el->hats,   hats_raw,   dt, 0.015f, 0.140f);
+    el->kick           = smooth_env(el->kick,           kick_raw,      dt, 0.015f, 0.140f);
+    el->bass           = smooth_env(el->bass,           bass_raw,      dt, 0.035f, 0.220f);
+    el->chords         = smooth_env(el->chords,         chords_raw,    dt, 0.035f, 0.220f);
+    el->snare          = smooth_env(el->snare,          snare_raw,     dt, 0.015f, 0.140f);
+    el->hats           = smooth_env(el->hats,           hats_raw,      dt, 0.015f, 0.140f);
+    el->vocal          = smooth_env(el->vocal,          vocal_raw,     dt, 0.024f, 0.145f);
+    el->vocal_dynamics = smooth_env(el->vocal_dynamics, vocal_dyn_raw, dt, 0.020f, 0.135f);
+
+    float syl_rms = (syl_flux_w > 0.0f) ? sqrtf(syl_flux_sum / syl_flux_w) : 0.0f;
+    float syl_peak3 = (syl_top[0] + syl_top[1] + syl_top[2]) / 3.0f;
+    float syl_flux = 0.65f * syl_peak3 + 0.35f * syl_rms;
+
+    float syl_cur_e = (syl_energy_w > 0.0f) ? sqrtf(syl_energy_sum / syl_energy_w) : 0.0f;
+    spectrum->vocal_env_fast = smooth_env(spectrum->vocal_env_fast, syl_cur_e, dt, 0.012f, 0.055f);
+    spectrum->vocal_env_slow = smooth_env(spectrum->vocal_env_slow, syl_cur_e, dt, 0.110f, 0.140f);
+    float syl_amp_onset = spectrum->vocal_env_fast - spectrum->vocal_env_slow;
+    if (syl_amp_onset < 0.0f) syl_amp_onset = 0.0f;
+
+    float syl_comb = 0.75f * syl_flux + 0.85f * syl_amp_onset;
+    spectrum->vocal_flux_floor = smooth_env(spectrum->vocal_flux_floor, syl_comb, dt, 0.80f, 0.45f);
+    float syl_above = syl_comb - spectrum->vocal_flux_floor * 0.55f;
+    if (syl_above < 0.0f) syl_above = 0.0f;
+
+    float snare_guard = clampf_fft(1.0f - 1.35f * snare_raw, 0.15f, 1.0f);
+    float syl_raw = clampf_fft((syl_above - 0.055f) / 0.24f, 0.0f, 1.0f) * snare_guard;
+    if (spectrum->hpss_count < 3) {
+        syl_raw = 0.0f;
+    }
+    el->vocal_syllable = smooth_env(el->vocal_syllable, syl_raw, dt, 0.008f, 0.055f);
 
     /* Smooth element spectral anchors & frequencies */
     bool first_slice = (spectrum->hpss_count <= 1);
@@ -1113,6 +1281,8 @@ void sr_spectrum_reset(SRSpectrum *spectrum) {
     size_t nb = (size_t)spectrum->num_bars;
     memset(spectrum->magnitude, 0, (size_t)(spectrum->fft_size / 2 + 1) * sizeof(float));
     memset(spectrum->history, 0, (size_t)spectrum->fft_size * sizeof(float));
+    memset(spectrum->side_history, 0, (size_t)spectrum->fft_size * sizeof(float));
+    memset(spectrum->side_magnitude, 0, (size_t)(spectrum->fft_size / 2 + 1) * sizeof(float));
     spectrum->history_filled = 0;
     memset(spectrum->bar_smoothed, 0, nb * sizeof(float));
     memset(spectrum->bar_temp, 0, nb * sizeof(float));
@@ -1122,9 +1292,16 @@ void sr_spectrum_reset(SRSpectrum *spectrum) {
     spectrum->hpss_count = 0;
     for (int i = 0; i < spectrum->num_bars; i++) {
         spectrum->bar_ema_db[i] = spectrum->min_db;
+        spectrum->bar_center[i] = 1.0f;
     }
+    spectrum->vocal_floor = 0.0f;
+    spectrum->vocal_floor_init = false;
     spectrum->bg_floor_db = spectrum->min_db;
     spectrum->bg_floor_init = false;
+    memset(spectrum->bar_vocal_ema, 0, nb * sizeof(float));
+    spectrum->vocal_env_fast = 0.0f;
+    spectrum->vocal_env_slow = 0.0f;
+    spectrum->vocal_flux_floor = 0.0f;
     spectrum->hpss_slice_accum = 0.0f;
     memset(spectrum->bar_prev_slice, 0, nb * sizeof(float));
     memset(spectrum->bar_percussive, 0, nb * sizeof(float));

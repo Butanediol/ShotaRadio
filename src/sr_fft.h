@@ -18,6 +18,9 @@ typedef struct SRSpectrumElements {
     float chords;           /* 180-3800 Hz polyphonic tonal harmonic body (0.0 - 1.0) */
     float snare;            /* 200-5500 Hz broadband percussive snap (0.0 - 1.0) */
     float hats;             /* 6000-15000 Hz high percussive shimmer (0.0 - 1.0) */
+    float vocal;            /* 300-3800 Hz center-focused tonal vocal presence (0.0 - 1.0) */
+    float vocal_dynamics;   /* Expressive vocal phrase/syllable surge (0.0 - 1.0) */
+    float vocal_syllable;   /* Vocal syllable/formant-change transient pulse (0.0 - 1.0) */
     float harmonic_ratio;   /* Overall harmonic share (0.0 - 1.0) */
     float percussive_ratio; /* Overall percussive share (0.0 - 1.0) */
     float kick_boost_db;    /* Active dB boost applied to kick */
@@ -93,6 +96,15 @@ typedef struct SRSpectrum {
     float *bar_harm_score;
 
     /* Perceptual foreground shaping buffers (Bark masking, tonality, novelty, adaptive floor) */
+    float *side_history;       /* Rolling stereo side (L-R)/2 history for center-vocal isolation */
+    float *side_magnitude;     /* Single-sided linear magnitude of side channel per bin */
+    float *bar_center;         /* Per-bar center-focus weight (0.0 - 1.0) */
+    float vocal_floor;         /* Slow adaptive vocal-band floor for phrase contrast */
+    bool vocal_floor_init;
+    float *bar_vocal_ema;      /* Short-term (~85ms) per-bar centered vocal EMA for syllable flux */
+    float vocal_env_fast;      /* Fast (~12ms) vocal band RMS envelope */
+    float vocal_env_slow;      /* Slow (~110ms) vocal band RMS envelope */
+    float vocal_flux_floor;    /* Adaptive local vocal flux floor */
     float *bar_bark;
     float *mask_kernel;
     float *bar_ema_db;
