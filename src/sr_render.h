@@ -9,6 +9,7 @@
 #include <shotaradio/shotaradio.h>
 #include "sr_fft.h"
 #include "sr_tempo.h"
+#include "sr_lyrics.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -28,6 +29,44 @@ typedef struct SRBarRowShade {
     uint16_t lift;   /* 0..256 top-end incandescent white lift */
     uint8_t alpha;   /* base row alpha 190..248 */
 } SRBarRowShade;
+
+/* Baked row bitmap for crisp single-line rendering and shutter transitions */
+typedef struct SRLyricRowBitmap {
+    uint8_t *bmp;
+    int w;
+    int h;
+    int ink_w;
+} SRLyricRowBitmap;
+
+/* Baked word bitmap for crisp word-by-word onset snap-in */
+typedef struct SRLyricWordBitmap {
+    uint8_t *bmp;
+    int w;
+    int h;
+    int ink_w;
+    int row_idx;
+    int x_in_row;
+    int advance_w;
+    int64_t start_ms;
+    int64_t end_ms;
+} SRLyricWordBitmap;
+
+/* Per-line dynamically sized & lazily baked visual cache */
+typedef struct SRLyricVisualLine {
+    bool baked;
+    float font_px;
+    int line_h;
+    int ascent;
+    int row_gap;
+    int row_count;
+    int total_h;
+
+    SRLyricRowBitmap *rows;
+    int row_baked_count;
+
+    SRLyricWordBitmap *words;
+    int word_baked_count;
+} SRLyricVisualLine;
 
 /* ===== Renderer ===== */
 
@@ -165,6 +204,32 @@ typedef struct SRRenderer {
     /* Progress bar state */
     int64_t current_position_ms;
     int64_t current_duration_ms;
+
+    /* Minimalist single-line kinetic lyrics state & lazy-baked cache */
+    SRLyrics lyrics;
+    double lyrics_time_ms;
+    double lyrics_last_time_ms;
+    bool lyrics_visible;
+    int lyrics_divider_x;
+    int lyrics_folio_x;
+    int lyrics_folio_w;
+    int lyrics_folio_top;
+    int lyrics_folio_bottom;
+    int lyrics_stage_y;
+    int lyrics_stage_h;
+    int lyrics_text_x;
+    int lyrics_text_w;
+    int lyrics_cached_text_w;
+    SRLyricVisualLine *lyrics_vis;
+    int lyrics_vis_count;
+    int lyrics_cur_idx;
+    int lyrics_prev_idx;
+    double lyrics_trans_start_ms;
+    bool lyrics_state_init;
+    float lyrics_env_low;
+    float lyrics_env_prism;
+    float lyrics_env_punch;
+    float lyrics_wave_phase;
 } SRRenderer;
 
 /**
@@ -192,6 +257,17 @@ SRRenderer *sr_renderer_create(int width, int height,
  * @param renderer Renderer to destroy (safe to pass NULL)
  */
 void sr_renderer_destroy(SRRenderer *renderer);
+
+/**
+ * Set synchronized lyrics for the Editorial Lyrics Folio.
+ * Pass NULL to hide the folio and restore the default full-width metadata layout.
+ */
+void sr_renderer_set_lyrics(SRRenderer *renderer, const SRLyrics *lyrics);
+
+/**
+ * Update sub-millisecond playback timestamp for synchronized lyrics rendering.
+ */
+void sr_renderer_set_lyrics_time(SRRenderer *renderer, double position_ms);
 
 /**
  * Set target video FPS for peak-hold physics.

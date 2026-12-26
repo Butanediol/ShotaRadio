@@ -9,6 +9,7 @@ Outputs raw video and audio in a NUT container to stdout, designed to be piped t
 
 - Real-time spectrum analyzer visualization
 - Cover art and metadata from audio files
+- Synchronized lyrics via [LRCLIB](https://lrclib.net) / local sidecar / embedded tags (word-by-word and line-by-line; downloaded lyrics are saved next to each audio file as `<track>.yaml` for offline reuse and manual editing, and local `.yaml` / `.yml` / `.lyricsfile.yaml` / `.lyricsfile.yml` / `.lrc` sidecars take priority)
 - Dynamic color
 - Shuffle and loop modes
 - Configurable video resolution, frame rate
@@ -92,6 +93,7 @@ CLI options:
 - `--spectrum-mode <mode>` - Spectrum bar mapping model: `psychoacoustic` (default), `simple`
 - `-s, --shuffle` - Enable shuffle mode
 - `-l, --loop` - Enable repeat/loop mode
+- `--no-lyrics` - Disable lyrics fetching and display
 - `--no-realtime` - Disable realtime frame pacing (max speed for file output)
 
 ### Example program

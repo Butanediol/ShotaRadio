@@ -8,6 +8,7 @@
 #include "sr_audio.h"
 #include "sr_fft.h"
 #include "sr_tempo.h"
+#include "sr_lyrics.h"
 #include "sr_render.h"
 #include "sr_muxer.h"
 #include "sr_playlist.h"
@@ -130,6 +131,7 @@ SRConfig sr_config_default(void) {
     config.colors = sr_colors_default();
 
     config.enable_dynamic_colors = true;  /* Enabled by default */
+    config.enable_lyrics = true;          /* Enabled by default */
     config.realtime = false;  /* Disabled by default (max speed for file output) */
 
     config.output_fd = STDOUT_FILENO;
@@ -432,6 +434,40 @@ static bool load_next_track(SRRadio *radio) {
     /* Update renderer with new track */
     sr_renderer_set_track(radio->renderer, info);
 
+    /* Load synchronized lyrics (sidecar -> LRCLIB -> embedded tag fallback) */
+    if (radio->config.enable_lyrics) {
+        SRLyrics lyrics = {0};
+        bool has_lyrics = sr_lyrics_load_for_track(filepath, info, true, &lyrics);
+        if (!has_lyrics && !lyrics.instrumental) {
+            const char *embedded = sr_audio_decoder_get_embedded_lyrics(radio->audio);
+            if (embedded && *embedded) {
+                if (sr_lyrics_parse_lrc(embedded, info->duration_ms, &lyrics) &&
+                    lyrics.line_count > 0) {
+                    sr_strlcpy(lyrics.source, "embedded", sizeof(lyrics.source));
+                    has_lyrics = true;
+                }
+            }
+        }
+        if (has_lyrics) {
+            sr_renderer_set_lyrics(radio->renderer, &lyrics);
+            SR_LOG_INFO("Loaded %s lyrics (%d lines, source: %s)",
+                        lyrics.sync_mode == SR_LYRICS_WORD_SYNC ? "word-synced" : "line-synced",
+                        lyrics.line_count,
+                        lyrics.source[0] ? lyrics.source : "unknown");
+        } else {
+            sr_renderer_set_lyrics(radio->renderer, NULL);
+            if (lyrics.instrumental) {
+                SR_LOG_INFO("Track marked instrumental (no lyrics)");
+            } else {
+                SR_LOG_DEBUG("No synchronized lyrics found for: %s - %s",
+                             info->artist, info->title);
+            }
+        }
+        sr_lyrics_free(&lyrics);
+    } else {
+        sr_renderer_set_lyrics(radio->renderer, NULL);
+    }
+
     /* Analyze variable-BPM & non-4/4 meter timeline (ArrowVortex-based) */
     SRTempoMap tempo_map;
     if (sr_tempo_map_analyze_file(filepath, &tempo_map)) {
@@ -570,6 +606,7 @@ SRError sr_radio_run(SRRadio *radio) {
                              0.5 * (double)samples_per_frame / (double)radio->config.audio_sample_rate;
             if (pos_sec < 0.0) pos_sec = 0.0;
             sr_renderer_set_tempo_time(radio->renderer, pos_sec);
+            sr_renderer_set_lyrics_time(radio->renderer, pos_sec * 1000.0);
 
             /* Analyze spectrum */
             sr_spectrum_analyze(radio->spectrum, radio->audio_buffer, total_samples);

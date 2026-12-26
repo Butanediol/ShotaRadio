@@ -158,6 +158,9 @@ typedef struct SRConfig {
     /* Dynamic color extraction */
     bool enable_dynamic_colors;     /* Extract colors from cover art (default: true) */
 
+    /* Synchronized lyrics (sidecar -> LRCLIB -> embedded) */
+    bool enable_lyrics;             /* Enable lyrics fetching and display (default: true) */
+
     /* Realtime mode */
     bool realtime;                /* Enable frame pacing for live streaming (default: false) */
 

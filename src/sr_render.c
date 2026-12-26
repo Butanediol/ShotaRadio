@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <math.h>
 
+#define SR_PI_F 3.14159265358979323846f
+
 /* stb_image already defined in sr_audio.c, just need declarations */
 #include "stb_image.h"
 
@@ -1032,6 +1034,702 @@ static void rebuild_spectrum_luts(SRRenderer *renderer, int num_bars) {
     renderer->cached_num_bars = num_bars;
 }
 
+/* ===== Minimalist Crisp Shutter-Cut Lyrics ===== */
+
+static void free_lyric_vis_bitmaps(SRLyricVisualLine *vl) {
+    if (!vl) return;
+    for (int r = 0; r < vl->row_baked_count; r++) {
+        free(vl->rows[r].bmp);
+    }
+    free(vl->rows);
+    vl->rows = NULL;
+    vl->row_baked_count = 0;
+
+    for (int w = 0; w < vl->word_baked_count; w++) {
+        free(vl->words[w].bmp);
+    }
+    free(vl->words);
+    vl->words = NULL;
+    vl->word_baked_count = 0;
+
+    vl->baked = false;
+}
+
+static void free_lyrics_vis(SRRenderer *renderer) {
+    if (!renderer) return;
+    for (int i = 0; i < renderer->lyrics_vis_count; i++) {
+        free_lyric_vis_bitmaps(&renderer->lyrics_vis[i]);
+    }
+    free(renderer->lyrics_vis);
+    renderer->lyrics_vis = NULL;
+    renderer->lyrics_vis_count = 0;
+    renderer->lyrics_cached_text_w = 0;
+    renderer->lyrics_cur_idx = -1;
+    renderer->lyrics_prev_idx = -1;
+    renderer->lyrics_trans_start_ms = -10000.0;
+    renderer->lyrics_state_init = false;
+    renderer->lyrics_env_low = 0.0f;
+    renderer->lyrics_env_prism = 0.0f;
+    renderer->lyrics_env_punch = 0.0f;
+    renderer->lyrics_wave_phase = 0.0f;
+}
+
+static void reset_lyrics_layout_cache(SRRenderer *renderer) {
+    free_lyrics_vis(renderer);
+    if (!renderer->lyrics.lines || renderer->lyrics.line_count <= 0 || renderer->lyrics_text_w < 80) {
+        return;
+    }
+    renderer->lyrics_vis = calloc((size_t)renderer->lyrics.line_count, sizeof(SRLyricVisualLine));
+    if (!renderer->lyrics_vis) return;
+    renderer->lyrics_vis_count = renderer->lyrics.line_count;
+    renderer->lyrics_cached_text_w = renderer->lyrics_text_w;
+}
+
+typedef struct SRTextSpan {
+    size_t start;
+    size_t len;
+} SRTextSpan;
+
+/* CJK-aware line wrapper returning byte spans; sets *out_overflow if last row exceeds max_width */
+static int wrap_lyric_text_spans(const SRRenderer *renderer, float px_size,
+                                 const char *text, float max_width,
+                                 int max_rows, SRTextSpan *out_spans,
+                                 bool *out_overflow) {
+    if (out_overflow) *out_overflow = false;
+    if (!text || !*text || max_rows <= 0 || max_width <= 8.0f) return 0;
+
+    size_t text_len = strlen(text);
+    size_t pos = 0;
+    int rows = 0;
+
+    while (pos < text_len && rows < max_rows) {
+        while (pos < text_len && text[pos] == ' ') pos++;
+        if (pos >= text_len) break;
+
+        if (rows == max_rows - 1) {
+            size_t len = text_len - pos;
+            while (len > 0 && text[pos + len - 1] == ' ') len--;
+            out_spans[rows].start = pos;
+            out_spans[rows].len = len;
+            if (len > 0) {
+                if (out_overflow) {
+                    SRTextPen pen = {0};
+                    measure_span(renderer->fonts, px_size, &pen, text + pos, text + pos + len);
+                    if (pen.x > max_width) {
+                        *out_overflow = true;
+                    }
+                }
+                rows++;
+            }
+            break;
+        }
+
+        const char *line_start = text + pos;
+        const char *p = line_start;
+        const char *last_break = NULL;
+        const char *last_fit = line_start;
+        SRTextPen pen = {0};
+        while (*p) {
+            const char *cur = p;
+            int cp = utf8_decode(&p);
+            sr_font_step(renderer->fonts, px_size, cp, &pen, NULL, 0, 0, 0, NULL);
+            if (pen.x <= max_width) {
+                last_fit = p;
+                if (cp == ' ' || cp == '-' || cp == '/' || is_cjk_codepoint(cp)) {
+                    last_break = (cp == ' ') ? cur : p;
+                }
+            } else {
+                break;
+            }
+        }
+
+        const char *end_ptr = *last_fit && last_break ? last_break : last_fit;
+        if (end_ptr == line_start) {
+            const char *adv = line_start;
+            utf8_decode(&adv);
+            end_ptr = adv;
+        }
+
+        size_t slen = (size_t)(end_ptr - line_start);
+        while (slen > 0 && line_start[slen - 1] == ' ') slen--;
+        out_spans[rows].start = pos;
+        out_spans[rows].len = slen;
+        rows++;
+
+        pos = (size_t)(end_ptr - text);
+    }
+
+    return rows;
+}
+
+static int layout_lyric_words(const SRRenderer *renderer, float px_size,
+                              const SRLyricLine *line, float max_width,
+                              int max_rows, int *out_row_idx,
+                              int *out_x_in_row, int *out_adv_w,
+                              bool *out_overflow) {
+    if (out_overflow) *out_overflow = false;
+    if (!line || line->word_count <= 0) return 0;
+
+    int row = 0;
+    float cur_x = 0.0f;
+    for (int w = 0; w < line->word_count; w++) {
+        const char *wtxt = line->words[w].text ? line->words[w].text : "";
+        float adv = measure_text_width(renderer->fonts, px_size, wtxt);
+        int adv_i = (int)ceilf(adv);
+
+        if (cur_x > 0.0f && cur_x + adv > max_width) {
+            if (row + 1 < max_rows) {
+                row++;
+                cur_x = 0.0f;
+            } else if (out_overflow) {
+                *out_overflow = true;
+            }
+        } else if (adv > max_width && out_overflow) {
+            *out_overflow = true;
+        }
+
+        if (out_row_idx) out_row_idx[w] = row;
+        if (out_x_in_row) out_x_in_row[w] = (int)floorf(cur_x + 0.5f);
+        if (out_adv_w) out_adv_w[w] = adv_i;
+        cur_x += adv;
+    }
+    return row + 1;
+}
+
+static void ensure_lyric_line_baked(SRRenderer *renderer, int idx) {
+    if (!renderer || idx < 0 || idx >= renderer->lyrics_vis_count) return;
+    SRLyricVisualLine *vl = &renderer->lyrics_vis[idx];
+    if (vl->baked) return;
+
+    const SRLyricLine *line = &renderer->lyrics.lines[idx];
+    int fh = renderer->frame.height;
+    float max_w = (float)renderer->lyrics_text_w;
+    int max_h = renderer->lyrics_stage_h;
+
+    /* Slightly larger single-line-first editorial tiers directly beneath progress bar */
+    const float tier_fracs[4] = { 0.0355f, 0.0310f, 0.0275f, 0.0240f };
+    const int tier_max_rows[4] = { 1, 1, 2, 2 };
+    bool is_word = (line->word_count > 0 && line->words != NULL);
+
+    float chosen_px = (float)fh * tier_fracs[3];
+    if (chosen_px < 18.0f) chosen_px = 18.0f;
+    int chosen_max_rows = 4;
+    int chosen_line_h = 0;
+    int chosen_ascent = 0;
+    int chosen_row_gap = 0;
+    int chosen_rows = 1;
+
+    SRTextSpan spans[4];
+    for (int t = 0; t < 4; t++) {
+        float px = (float)fh * tier_fracs[t];
+        if (px < 18.0f) px = 18.0f;
+        int asc;
+        int lh = sr_font_line_height(renderer->fonts, px, &asc) + 8;
+        int rg = clampi((int)(px * 0.16f + 0.5f), 4, 12);
+
+        bool overflow = false;
+        int rc = 1;
+        if (is_word) {
+            rc = layout_lyric_words(renderer, px, line, max_w, tier_max_rows[t],
+                                    NULL, NULL, NULL, &overflow);
+        } else {
+            rc = wrap_lyric_text_spans(renderer, px, line->text, max_w,
+                                       tier_max_rows[t], spans, &overflow);
+        }
+        if (rc < 1) rc = 1;
+        int th = rc * lh + (rc - 1) * rg;
+
+        chosen_px = px;
+        chosen_max_rows = tier_max_rows[t];
+        chosen_line_h = lh;
+        chosen_ascent = asc;
+        chosen_row_gap = rg;
+        chosen_rows = rc;
+
+        if (!overflow && th <= max_h) {
+            break;
+        }
+    }
+
+    vl->font_px = chosen_px;
+    vl->line_h = chosen_line_h;
+    vl->ascent = chosen_ascent;
+    vl->row_gap = chosen_row_gap;
+    vl->row_count = chosen_rows;
+    vl->total_h = chosen_rows * chosen_line_h + (chosen_rows - 1) * chosen_row_gap;
+
+    if (is_word) {
+        int wc = line->word_count;
+        int *row_idx = calloc((size_t)wc, sizeof(int));
+        int *x_in_row = calloc((size_t)wc, sizeof(int));
+        int *adv_w = calloc((size_t)wc, sizeof(int));
+        vl->words = calloc((size_t)wc, sizeof(SRLyricWordBitmap));
+        if (row_idx && x_in_row && adv_w && vl->words) {
+            int rc = layout_lyric_words(renderer, chosen_px, line, max_w, chosen_max_rows,
+                                        row_idx, x_in_row, adv_w, NULL);
+            if (rc < 1) rc = 1;
+            vl->row_count = rc;
+            vl->total_h = rc * chosen_line_h + (rc - 1) * chosen_row_gap;
+            vl->word_baked_count = wc;
+
+            for (int w = 0; w < wc; w++) {
+                SRLyricWordBitmap *wb = &vl->words[w];
+                const char *wtxt = line->words[w].text ? line->words[w].text : "";
+                int adv_actual = 0;
+                wb->bmp = render_text(renderer->fonts, chosen_px,
+                                         wtxt, &wb->w, &wb->h, &wb->ink_w, &adv_actual);
+                wb->row_idx = row_idx[w];
+                wb->x_in_row = x_in_row[w];
+                wb->advance_w = adv_actual > 0 ? adv_actual : adv_w[w];
+                wb->start_ms = line->words[w].start_ms;
+                wb->end_ms = line->words[w].end_ms;
+            }
+        }
+        free(row_idx);
+        free(x_in_row);
+        free(adv_w);
+    } else {
+        int rc = wrap_lyric_text_spans(renderer, chosen_px, line->text, max_w,
+                                       chosen_max_rows, spans, NULL);
+        if (rc > 0) {
+            vl->rows = calloc((size_t)rc, sizeof(SRLyricRowBitmap));
+            if (vl->rows) {
+                vl->row_baked_count = rc;
+                vl->row_count = rc;
+                vl->total_h = rc * chosen_line_h + (rc - 1) * chosen_row_gap;
+                char row_buf[1024];
+                for (int r = 0; r < rc; r++) {
+                    size_t len = spans[r].len;
+                    if (len >= sizeof(row_buf)) len = sizeof(row_buf) - 1;
+                    memcpy(row_buf, line->text + spans[r].start, len);
+                    row_buf[len] = '\0';
+                    SRLyricRowBitmap *rb = &vl->rows[r];
+                    rb->bmp = render_text(renderer->fonts, chosen_px,
+                                             row_buf, &rb->w, &rb->h, &rb->ink_w, NULL);
+                }
+            }
+        }
+    }
+
+    vl->baked = true;
+}
+
+static void draw_alpha_clipped(SRFrameBuffer *fb, int x, int y,
+                               const uint8_t *alpha, int w, int h,
+                               uint32_t color, float opacity,
+                               int clip_x0, int clip_y0, int clip_x1, int clip_y1) {
+    if (!fb || !fb->data || !alpha || w <= 0 || h <= 0 || opacity <= 0.002f) return;
+    int x0 = clip_x0 > 0 ? clip_x0 : 0;
+    int y0 = clip_y0 > 0 ? clip_y0 : 0;
+    int x1 = clip_x1 < fb->width ? clip_x1 : fb->width;
+    int y1 = clip_y1 < fb->height ? clip_y1 : fb->height;
+    uint8_t r = color_r(color);
+    uint8_t g = color_g(color);
+    uint8_t b = color_b(color);
+    uint32_t op_u8 = (uint32_t)clamp_u8(opacity * 255.0f);
+
+    for (int py = 0; py < h; py++) {
+        int dy = y + py;
+        if (dy < y0 || dy >= y1) continue;
+        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+        const uint8_t *srow = alpha + (size_t)py * (size_t)w;
+        for (int px = 0; px < w; px++) {
+            int dx = x + px;
+            if (dx < x0 || dx >= x1) continue;
+            uint8_t a = (uint8_t)((srow[px] * op_u8 + 127u) / 255u);
+            if (a > 0) {
+                blend_pixel_text_linear(drow + (size_t)dx * 4, r, g, b, a);
+            }
+        }
+    }
+}
+
+static int find_active_lyric_index(const SRLyrics *lyrics, double t_ms) {
+    if (!lyrics || !lyrics->lines || lyrics->line_count <= 0) return -1;
+    if (t_ms < (double)lyrics->lines[0].start_ms) return -1;
+
+    int lo = 0;
+    int hi = lyrics->line_count - 1;
+    int ans = 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if ((double)lyrics->lines[mid].start_ms <= t_ms) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
+/* Sub-pixel bilinear sampler for zero-allocation acoustic glass refraction */
+static inline float sample_alpha_bilinear(const uint8_t *bmp, int w, int h, float fx, float fy) {
+    if (fx <= -1.0f || fy <= -1.0f || fx >= (float)w || fy >= (float)h) return 0.0f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+
+    float v00 = (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) ? (float)bmp[y0 * w + x0] : 0.0f;
+    float v10 = (x1 >= 0 && x1 < w && y0 >= 0 && y0 < h) ? (float)bmp[y0 * w + x1] : 0.0f;
+    float v01 = (x0 >= 0 && x0 < w && y1 >= 0 && y1 < h) ? (float)bmp[y1 * w + x0] : 0.0f;
+    float v11 = (x1 >= 0 && x1 < w && y1 >= 0 && y1 < h) ? (float)bmp[y1 * w + x1] : 0.0f;
+
+    float top = v00 + (v10 - v00) * tx;
+    float bot = v01 + (v11 - v01) * tx;
+    return top + (bot - top) * ty;
+}
+
+/* 5-tap micro-bokeh optical defocus kernel */
+static inline float sample_alpha_soft(const uint8_t *bmp, int w, int h,
+                                      float fx, float fy, float defocus_px) {
+    float c = sample_alpha_bilinear(bmp, w, h, fx, fy);
+    if (defocus_px <= 0.05f) return c;
+    float l = sample_alpha_bilinear(bmp, w, h, fx - defocus_px, fy);
+    float r = sample_alpha_bilinear(bmp, w, h, fx + defocus_px, fy);
+    float u = sample_alpha_bilinear(bmp, w, h, fx, fy - defocus_px);
+    float d = sample_alpha_bilinear(bmp, w, h, fx, fy + defocus_px);
+    return 0.44f * c + 0.14f * (l + r + u + d);
+}
+
+/* Per-channel linear-light text blend so chromatic dispersion fringes only edges */
+static inline void blend_pixel_text_linear_rgb(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b,
+                                               uint8_t ar, uint8_t ag, uint8_t ab) {
+    if ((ar | ag | ab) == 0) return;
+    uint32_t ir = 255u - ar;
+    uint32_t ig = 255u - ag;
+    uint32_t ib = 255u - ab;
+    uint32_t rl = (g_srgb_to_lin12[r] * ar + g_srgb_to_lin12[dst[0]] * ir + 127u) / 255u;
+    uint32_t gl = (g_srgb_to_lin12[g] * ag + g_srgb_to_lin12[dst[1]] * ig + 127u) / 255u;
+    uint32_t bl = (g_srgb_to_lin12[b] * ab + g_srgb_to_lin12[dst[2]] * ib + 127u) / 255u;
+    dst[0] = g_lin12_to_srgb[rl > 4095u ? 4095u : rl];
+    dst[1] = g_lin12_to_srgb[gl > 4095u ? 4095u : gl];
+    dst[2] = g_lin12_to_srgb[bl > 4095u ? 4095u : bl];
+    dst[3] = 255;
+}
+
+static void draw_alpha_optical(SRFrameBuffer *fb, int x, int y,
+                               const uint8_t *alpha, int w, int h,
+                               uint32_t color, float opacity,
+                               int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                               float chroma_px, float stretch_x, float stretch_y,
+                               float defocus_px) {
+    if (!fb || !fb->data || !alpha || w <= 0 || h <= 0 || opacity <= 0.002f) return;
+
+    if (chroma_px < 0.04f && defocus_px < 0.04f &&
+        fabsf(stretch_x - 1.0f) < 0.002f && fabsf(stretch_y - 1.0f) < 0.002f) {
+        draw_alpha_clipped(fb, x, y, alpha, w, h, color, opacity,
+                           clip_x0, clip_y0, clip_x1, clip_y1);
+        return;
+    }
+
+    int pad = (int)ceilf(chroma_px * 1.4f + defocus_px + 3.0f);
+    int x0 = clip_x0 > 0 ? clip_x0 : 0;
+    int y0 = clip_y0 > 0 ? clip_y0 : 0;
+    int x1 = clip_x1 < fb->width ? clip_x1 : fb->width;
+    int y1 = clip_y1 < fb->height ? clip_y1 : fb->height;
+
+    int dx0 = x - pad;
+    int dy0 = y - pad;
+    int dx1 = x + w + pad;
+    int dy1 = y + h + pad;
+    if (dx0 < x0) dx0 = x0;
+    if (dy0 < y0) dy0 = y0;
+    if (dx1 > x1) dx1 = x1;
+    if (dy1 > y1) dy1 = y1;
+    if (dx0 >= dx1 || dy0 >= dy1) return;
+
+    uint8_t r = color_r(color);
+    uint8_t g = color_g(color);
+    uint8_t b = color_b(color);
+
+    float cx = 0.5f * (float)(w - 1);
+    float cy = 0.5f * (float)(h - 1);
+    float inv_sx = (stretch_x > 0.2f) ? (1.0f / stretch_x) : 1.0f;
+    float inv_sy = (stretch_y > 0.2f) ? (1.0f / stretch_y) : 1.0f;
+    bool use_chroma = (chroma_px > 0.04f);
+    float chroma_y = chroma_px * 0.32f;
+
+    for (int dy = dy0; dy < dy1; dy++) {
+        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+        float sy = cy + ((float)(dy - y) - cy) * inv_sy;
+
+        for (int dx = dx0; dx < dx1; dx++) {
+            float sx = cx + ((float)(dx - x) - cx) * inv_sx;
+
+            if (use_chroma) {
+                /* Subtle diagonal glass-prism optical dispersion on R/B channels */
+                float af_r = sample_alpha_soft(alpha, w, h, sx - chroma_px, sy - chroma_y, defocus_px);
+                float af_g = sample_alpha_soft(alpha, w, h, sx, sy, defocus_px);
+                float af_b = sample_alpha_soft(alpha, w, h, sx + chroma_px, sy + chroma_y, defocus_px);
+                uint8_t ar = clamp_u8(af_r * opacity);
+                uint8_t ag = clamp_u8(af_g * opacity);
+                uint8_t ab = clamp_u8(af_b * opacity);
+                if ((ar | ag | ab) != 0) {
+                    blend_pixel_text_linear_rgb(drow + (size_t)dx * 4, r, g, b, ar, ag, ab);
+                }
+            } else {
+                float af = sample_alpha_soft(alpha, w, h, sx, sy, defocus_px);
+                uint8_t a = clamp_u8(af * opacity);
+                if (a > 0) {
+                    blend_pixel_text_linear(drow + (size_t)dx * 4, r, g, b, a);
+                }
+            }
+        }
+    }
+}
+
+/* Crisp 60ms upward shutter shear with optical defocus for the outgoing line */
+static void draw_outgoing_lyric_shutter(SRRenderer *renderer, SRFrameBuffer *fb,
+                                        int prev_idx, float trans_t,
+                                        float base_chroma) {
+    if (prev_idx < 0 || prev_idx >= renderer->lyrics_vis_count) return;
+    SRLyricVisualLine *pvl = &renderer->lyrics_vis[prev_idx];
+    if (!pvl->baked) return;
+
+    float t = clampf(trans_t, 0.0f, 1.0f);
+    float e = t * t; /* Crisp quadratic ease-in exit */
+    float fade = (1.0f - e) * 0.85f;
+    if (fade <= 0.01f) return;
+
+    float px_scale_y = (float)fb->height / 1080.0f;
+    float defocus = 1.6f * px_scale_y * e;
+    float chroma = fmaxf(base_chroma, 1.6f * px_scale_y * e);
+
+    int text_x = renderer->lyrics_text_x;
+    int clip_x0 = text_x - 10;
+    int clip_x1 = text_x + renderer->lyrics_text_w + 10;
+    int row_stride = pvl->line_h + pvl->row_gap;
+    int block_y = renderer->lyrics_stage_y;
+    int shift_y = -(int)floorf(e * 18.0f * px_scale_y + 0.5f);
+    double cut_ms = renderer->lyrics_trans_start_ms;
+
+    if (pvl->word_baked_count > 0 && pvl->words) {
+        for (int w = 0; w < pvl->word_baked_count; w++) {
+            const SRLyricWordBitmap *wb = &pvl->words[w];
+            if (!wb->bmp || (double)wb->start_ms > cut_ms) continue;
+            int row_top = block_y + wb->row_idx * row_stride;
+            draw_alpha_optical(fb, text_x + wb->x_in_row - 4, row_top - 4 + shift_y,
+                               wb->bmp, wb->w, wb->h,
+                               renderer->colors.text, fade,
+                               clip_x0, row_top, clip_x1, row_top + pvl->line_h,
+                               chroma, 1.0f, 1.0f, defocus);
+        }
+    } else if (pvl->row_baked_count > 0 && pvl->rows) {
+        for (int r = 0; r < pvl->row_baked_count; r++) {
+            const SRLyricRowBitmap *rb = &pvl->rows[r];
+            if (!rb->bmp) continue;
+            int row_top = block_y + r * row_stride;
+            draw_alpha_optical(fb, text_x - 4, row_top - 4 + shift_y,
+                               rb->bmp, rb->w, rb->h,
+                               renderer->colors.text, fade,
+                               clip_x0, row_top, clip_x1, row_top + pvl->line_h,
+                               chroma, 1.0f, 1.0f, defocus);
+        }
+    }
+}
+
+static void draw_lyrics_folio(SRRenderer *renderer, SRFrameBuffer *fb) {
+    if (!renderer->lyrics_visible || !renderer->lyrics.lines ||
+        renderer->lyrics.line_count <= 0 || renderer->lyrics_vis_count != renderer->lyrics.line_count) {
+        return;
+    }
+
+    int count = renderer->lyrics.line_count;
+    double t_ms = renderer->lyrics_time_ms;
+    if (t_ms < 0.0) t_ms = 0.0;
+
+    int stage_y = renderer->lyrics_stage_y;
+    int stage_h = renderer->lyrics_stage_h;
+    int text_x = renderer->lyrics_text_x;
+    int text_w = renderer->lyrics_text_w;
+    int clip_x0 = text_x - 12;
+    int clip_x1 = text_x + text_w + 12;
+    if (stage_h < 40 || text_w < 60) return;
+
+    /* Transient-gated optical refraction envelopes (rock-steady in calm passages) */
+    float dt = (renderer->video_fps > 0) ? (1.0f / (float)renderer->video_fps) : (1.0f / 30.0f);
+    float prism_in = 0.0f, punch_in = 0.0f;
+    if (renderer->has_elements) {
+        const SRSpectrumElements *el = &renderer->elements;
+        float peak_boost = fmaxf(el->kick_boost_db, el->snare_boost_db);
+        prism_in = clampf((peak_boost - 0.60f) / 2.20f, 0.0f, 1.0f);
+        punch_in = (el->kick_boost_db > 0.75f)
+            ? clampf(el->kick * clampf((el->kick_boost_db - 0.55f) / 2.20f, 0.0f, 1.0f), 0.0f, 1.0f)
+            : 0.0f;
+    }
+
+    float tau_prism = (prism_in > renderer->lyrics_env_prism) ? 0.016f : 0.155f;
+    float tau_punch = (punch_in > renderer->lyrics_env_punch) ? 0.018f : 0.130f;
+
+    renderer->lyrics_env_low = 0.0f;
+    renderer->lyrics_env_prism += (prism_in - renderer->lyrics_env_prism) * (1.0f - expf(-dt / tau_prism));
+    renderer->lyrics_env_punch += (punch_in - renderer->lyrics_env_punch) * (1.0f - expf(-dt / tau_punch));
+
+    float px_scale_y = (float)fb->height / 1080.0f;
+    float chroma_px = 3.40f * px_scale_y * renderer->lyrics_env_prism;
+    float stretch_x = 1.0f + 0.032f * renderer->lyrics_env_punch;
+    float stretch_y = 1.0f - 0.018f * renderer->lyrics_env_punch;
+    float defocus_base = 1.25f * px_scale_y * renderer->lyrics_env_prism;
+
+    int active_idx = find_active_lyric_index(&renderer->lyrics, t_ms);
+
+    /* Interlude / silence detection -> calm empty negative space */
+    bool in_interlude = false;
+    if (active_idx < 0) {
+        in_interlude = true;
+    } else if (active_idx + 1 < count) {
+        int64_t cur_end = renderer->lyrics.lines[active_idx].end_ms;
+        int64_t next_start = renderer->lyrics.lines[active_idx + 1].start_ms;
+        if (next_start - cur_end >= 2500 && t_ms > (double)cur_end + 250.0) {
+            in_interlude = true;
+        }
+    } else {
+        int64_t last_end = renderer->lyrics.lines[active_idx].end_ms;
+        if (t_ms > (double)last_end + 400.0) {
+            in_interlude = true;
+        }
+    }
+
+    int eff_idx = in_interlude ? -1 : active_idx;
+
+    /* Transition tracking (snap cleanly on track start or backward seek) */
+    bool snap = !renderer->lyrics_state_init || (t_ms < renderer->lyrics_last_time_ms - 120.0);
+    if (snap) {
+        renderer->lyrics_cur_idx = eff_idx;
+        renderer->lyrics_prev_idx = -1;
+        renderer->lyrics_trans_start_ms = -10000.0;
+        renderer->lyrics_state_init = true;
+    } else if (eff_idx != renderer->lyrics_cur_idx) {
+        renderer->lyrics_prev_idx = renderer->lyrics_cur_idx;
+        renderer->lyrics_cur_idx = eff_idx;
+        renderer->lyrics_trans_start_ms = t_ms;
+    }
+    renderer->lyrics_last_time_ms = t_ms;
+
+    /* Keep only current, previous, and next line baked in memory */
+    int prev_idx = renderer->lyrics_prev_idx;
+    int next_idx = (active_idx >= 0 && active_idx + 1 < count) ? (active_idx + 1) : 0;
+    for (int i = 0; i < count; i++) {
+        bool keep = (i == eff_idx) || (i == prev_idx) || (i == next_idx);
+        if (keep) {
+            if (i == eff_idx || i == next_idx) ensure_lyric_line_baked(renderer, i);
+        } else if (renderer->lyrics_vis[i].baked) {
+            free_lyric_vis_bitmaps(&renderer->lyrics_vis[i]);
+        }
+    }
+
+    /* Crisp 60ms outgoing shutter cut, strictly before incoming line snaps in (no text collision) */
+    double trans_elapsed = t_ms - renderer->lyrics_trans_start_ms;
+    bool in_cut = (prev_idx >= 0 && prev_idx != eff_idx && trans_elapsed >= 0.0);
+    if (in_cut && trans_elapsed < 60.0) {
+        draw_outgoing_lyric_shutter(renderer, fb, prev_idx, (float)(trans_elapsed / 60.0),
+                                    chroma_px);
+        return;
+    }
+
+    /* Pure negative space during silence/interludes */
+    if (eff_idx < 0 || eff_idx >= count) return;
+
+    double enter_offset_ms = (in_cut && trans_elapsed < 400.0) ? 60.0 : 0.0;
+
+    const SRLyricLine *line = &renderer->lyrics.lines[eff_idx];
+    SRLyricVisualLine *vl = &renderer->lyrics_vis[eff_idx];
+    if (!vl->baked) return;
+
+    int row_stride = vl->line_h + vl->row_gap;
+    int block_y = stage_y;
+
+    if (vl->word_baked_count > 0 && vl->words) {
+        /* ===== Word-by-Word: Crisp Onset Snap-In + Acoustic Glass Optics ===== */
+        int64_t latest_started_ms = -1;
+        for (int w = 0; w < vl->word_baked_count; w++) {
+            int64_t ws = vl->words[w].start_ms;
+            if ((double)ws <= t_ms && ws > latest_started_ms) {
+                latest_started_ms = ws;
+            }
+        }
+        if (latest_started_ms < 0) return;
+
+        float word_slide_px = 10.0f * px_scale_y;
+        float step_t = clampf((float)((t_ms - (double)latest_started_ms) / 90.0), 0.0f, 1.0f);
+
+        for (int w = 0; w < vl->word_baked_count; w++) {
+            const SRLyricWordBitmap *wb = &vl->words[w];
+            if (!wb->bmp || (double)wb->start_ms > t_ms) continue;
+
+            double age_ms = t_ms - (double)wb->start_ms;
+            if (wb->start_ms == line->start_ms) age_ms -= enter_offset_ms;
+            if (age_ms < 0.0) age_ms = 0.0;
+            float u = clampf((float)(age_ms / 90.0), 0.0f, 1.0f);
+            float inv = 1.0f - u;
+            float inv2 = inv * inv;
+            float ease = 1.0f - inv2 * inv2; /* Quartic ease-out */
+            int dy = (int)floorf((1.0f - ease) * word_slide_px + 0.5f);
+
+            int row_top = block_y + wb->row_idx * row_stride;
+            int wx = text_x + wb->x_in_row - 4;
+            int wy = row_top - 4 + dy;
+
+            bool is_active_word = (wb->start_ms == latest_started_ms);
+            float react = is_active_word ? 1.0f : 0.55f;
+            float w_chroma = chroma_px * react;
+            float w_sx = 1.0f + (stretch_x - 1.0f) * react;
+            float w_sy = 1.0f + (stretch_y - 1.0f) * react;
+            float w_defocus = defocus_base * react + (1.1f * px_scale_y * (1.0f - ease));
+
+            int rclip_y0 = (u < 1.0f) ? (row_top - 4) : (row_top - 8);
+            int rclip_y1 = (u < 1.0f) ? (row_top + vl->line_h) : (row_top + vl->line_h + 8);
+
+            uint32_t col = renderer->colors.text;
+            float op = ease;
+            if (is_active_word) {
+                float atk = clampf(1.0f - (float)(age_ms / 100.0), 0.0f, 1.0f);
+                col = lerp_argb(renderer->colors.text, renderer->colors.spectrum_peak, 0.36f * atk);
+            } else {
+                op = ease * (1.0f - 0.42f * step_t); /* Decisive step-down to 0.58 */
+            }
+
+            draw_alpha_optical(fb, wx, wy, wb->bmp, wb->w, wb->h,
+                               col, op, clip_x0, rclip_y0, clip_x1, rclip_y1,
+                               w_chroma, w_sx, w_sy, w_defocus);
+        }
+    } else if (vl->row_baked_count > 0 && vl->rows) {
+        /* ===== Line-by-Line: Crisp Split-Shutter Cut + Acoustic Glass Optics ===== */
+        float row_slide_px = 14.0f * px_scale_y;
+        for (int r = 0; r < vl->row_baked_count; r++) {
+            const SRLyricRowBitmap *rb = &vl->rows[r];
+            if (!rb->bmp) continue;
+
+            double age_ms = t_ms - (double)line->start_ms - enter_offset_ms - (double)r * 28.0;
+            if (age_ms < 0.0) continue;
+
+            float u = clampf((float)(age_ms / 130.0), 0.0f, 1.0f);
+            float inv = 1.0f - u;
+            float inv2 = inv * inv;
+            float ease = 1.0f - inv2 * inv2; /* Quartic ease-out */
+            int dy = (int)floorf((1.0f - ease) * row_slide_px + 0.5f);
+
+            float atk = clampf(1.0f - (float)(age_ms / 120.0), 0.0f, 1.0f);
+            uint32_t col = lerp_argb(renderer->colors.text, renderer->colors.spectrum_peak, 0.32f * atk);
+            int row_top = block_y + r * row_stride;
+
+            float r_defocus = defocus_base + 1.1f * px_scale_y * (1.0f - ease);
+            int rclip_y0 = (u < 1.0f) ? (row_top - 4) : (row_top - 8);
+            int rclip_y1 = (u < 1.0f) ? (row_top + vl->line_h) : (row_top + vl->line_h + 8);
+
+            draw_alpha_optical(fb, text_x - 4, row_top - 4 + dy,
+                               rb->bmp, rb->w, rb->h,
+                               col, 0.96f * ease,
+                               clip_x0, rclip_y0, clip_x1, rclip_y1,
+                               chroma_px, stretch_x, stretch_y, r_defocus);
+        }
+    }
+}
+
 /* ===== Cache Construction ===== */
 
 static void draw_baseline_hairline(SRFrameBuffer *base, int x, int y, int w) {
@@ -1076,6 +1774,23 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
         rebuild_spectrum_luts(renderer, renderer->cached_num_bars);
     }
 
+    /* Keep 100% original horizontal metadata layout; lyrics sit compactly below progress bar */
+    bool want_lyrics = (!fullscreen && renderer->lyrics.line_count > 0 && w >= 640 && h >= 360);
+    int max_lyrics_bottom = h;
+    if (want_lyrics) {
+        int spec_y = renderer->layout.spectrum_y;
+        int hdr_offset = (int)((float)h * 0.032f);
+        if (hdr_offset < 28) hdr_offset = 28;
+        int hdr_y = spec_y - hdr_offset;
+        int cb_h = renderer->hud_ascent + 2;
+        if (cb_h < 14) cb_h = 14;
+        int t_max_h = clampi((int)((float)cb_h * 1.75f + 0.5f), 24, 72);
+        int t_base_y = hdr_y + cb_h;
+        bool has_tempo = renderer->tempo_map.valid && renderer->tempo_map.count > 0;
+        max_lyrics_bottom = has_tempo ? (t_base_y - t_max_h - 18) : (hdr_y - 24);
+    }
+    renderer->lyrics_visible = want_lyrics;
+
     if (has_cover) {
         /* Place cover on left, clamped nicely to margin_x */
         draw_cover_with_shadow(hero,
@@ -1086,13 +1801,15 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
 
         meta_x = renderer->cover_actual_x + renderer->cover_actual_width + (int)((float)w * 0.038f);
         meta_w = (w - margin_x) - meta_x;
-        if (meta_w < 120) meta_w = 120;
         hero_center_y = renderer->cover_actual_y + renderer->cover_actual_height / 2;
+        if (meta_w < 120) meta_w = 120;
     } else {
         meta_w = (int)((float)w * 0.68f);
         meta_x = (w - meta_w) / 2;
         hero_center_y = (int)((float)h * 0.31f);
     }
+
+    bool left_align_meta = has_cover;
 
     /* Prepare wrapped title bitmaps (1-2 lines) */
     SRFonts *font = renderer->fonts;
@@ -1150,7 +1867,7 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     bool show_prog = renderer->layout.progress_bar_enabled && renderer->current_duration_ms > 0;
     int prog_h = renderer->layout.progress_bar_height;
     if (prog_h < 3) prog_h = 3;
-    int prog_w_cap = has_cover ? (int)((float)w * 0.44f) : (int)((float)w * 0.48f);
+    int prog_w_cap = left_align_meta ? (int)((float)w * 0.44f) : (int)((float)w * 0.48f);
     int prog_w = meta_w < prog_w_cap ? meta_w : prog_w_cap;
     int time_row_h = (int)ceilf((float)renderer->time_ascent + 6.0f);
 
@@ -1161,34 +1878,41 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     if (alb_bmp) stack_h += (stack_h > 0 ? gap_album : 0) + alb_h;
     if (show_prog) stack_h += (stack_h > 0 ? gap_prog : 0) + prog_h + 10 + time_row_h;
 
-    int cur_y = hero_center_y - stack_h / 2;
+    int gap_lyrics = want_lyrics ? clampi((int)((float)h * 0.026f), 16, 34) : 0;
+    int lyrics_reserve_h = want_lyrics ? clampi((int)((float)h * 0.052f), 36, 68) : 0;
+    int total_stack_h = stack_h + (want_lyrics ? (gap_lyrics + lyrics_reserve_h) : 0);
+    int cur_y = hero_center_y - total_stack_h / 2;
+    if (want_lyrics) {
+        int min_top = has_cover ? (renderer->cover_actual_y - 8) : (int)((float)h * 0.08f);
+        if (cur_y < min_top) cur_y = min_top;
+    }
 
     uint32_t artist_color = (renderer->colors.text & 0x00FFFFFFu) | 0xBA000000u; /* ~73% */
     uint32_t album_color  = (renderer->colors.text & 0x00FFFFFFu) | 0x8C000000u; /* ~55% */
 
     if (tl1_bmp) {
-        int tx = has_cover ? (meta_x - 4) : (meta_x + (meta_w - tl1_w) / 2);
+        int tx = left_align_meta ? (meta_x - 4) : (meta_x + (meta_w - tl1_w) / 2);
         draw_text_crisp(hero, tx, cur_y, tl1_bmp, tl1_w, tl1_h,
                         renderer->colors.text, fullscreen);
         cur_y += tl1_h;
     }
     if (tl2_bmp) {
         cur_y += gap_title_lines;
-        int tx = has_cover ? (meta_x - 4) : (meta_x + (meta_w - tl2_w) / 2);
+        int tx = left_align_meta ? (meta_x - 4) : (meta_x + (meta_w - tl2_w) / 2);
         draw_text_crisp(hero, tx, cur_y, tl2_bmp, tl2_w, tl2_h,
                         renderer->colors.text, fullscreen);
         cur_y += tl2_h;
     }
     if (art_bmp) {
         if (tl1_bmp || tl2_bmp) cur_y += gap_artist;
-        int ax = has_cover ? (meta_x - 4) : (meta_x + (meta_w - art_w) / 2);
+        int ax = left_align_meta ? (meta_x - 4) : (meta_x + (meta_w - art_w) / 2);
         draw_text_crisp(hero, ax, cur_y, art_bmp, art_w, art_h,
                         artist_color, fullscreen);
         cur_y += art_h;
     }
     if (alb_bmp) {
         if (tl1_bmp || tl2_bmp || art_bmp) cur_y += gap_album;
-        int bx = has_cover ? (meta_x - 4) : (meta_x + (meta_w - alb_w) / 2);
+        int bx = left_align_meta ? (meta_x - 4) : (meta_x + (meta_w - alb_w) / 2);
         draw_text_crisp(hero, bx, cur_y, alb_bmp, alb_w, alb_h,
                         album_color, fullscreen);
         cur_y += alb_h;
@@ -1206,7 +1930,7 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     renderer->cached_duration_ms = renderer->current_duration_ms;
     if (show_prog) {
         if (had_meta) cur_y += gap_prog;
-        renderer->prog_x = has_cover ? meta_x : (meta_x + (meta_w - prog_w) / 2);
+        renderer->prog_x = left_align_meta ? meta_x : (meta_x + (meta_w - prog_w) / 2);
         renderer->prog_y = cur_y;
         renderer->prog_w = prog_w;
         renderer->prog_h = prog_h;
@@ -1222,6 +1946,36 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
         int dur_w = measure_time_str(renderer, dur_str);
         draw_time_str(&base, renderer, renderer->prog_x + renderer->prog_w - dur_w,
                       renderer->time_y, dur_str, renderer->colors.text, 0.52f);
+    }
+
+    /* Compact vertical lyrics strip directly beneath progress bar & timestamps */
+    if (want_lyrics) {
+        int meta_bottom = show_prog ? (renderer->time_y + time_row_h) : cur_y;
+        int stage_y = meta_bottom + gap_lyrics;
+        int avail_h = max_lyrics_bottom - stage_y;
+        if (avail_h < 34) {
+            renderer->lyrics_visible = false;
+        } else {
+            int stage_h = clampi(avail_h, 34, (int)((float)h * 0.105f));
+            int l_x = has_cover ? meta_x : (show_prog ? renderer->prog_x : meta_x);
+            int l_w = has_cover ? meta_w : (show_prog ? renderer->prog_w : meta_w);
+
+            renderer->lyrics_visible = true;
+            renderer->lyrics_divider_x = 0;
+            renderer->lyrics_folio_x = l_x;
+            renderer->lyrics_folio_w = l_w;
+            renderer->lyrics_folio_top = stage_y;
+            renderer->lyrics_folio_bottom = stage_y + stage_h;
+            renderer->lyrics_stage_y = stage_y;
+            renderer->lyrics_stage_h = stage_h;
+            renderer->lyrics_text_x = l_x;
+            renderer->lyrics_text_w = l_w;
+
+            if (renderer->lyrics_cached_text_w != renderer->lyrics_text_w ||
+                renderer->lyrics_vis_count != renderer->lyrics.line_count) {
+                reset_lyrics_layout_cache(renderer);
+            }
+        }
     }
 
     /* Rebuild spectrum gradient LUT (fullscreen mode only; non-fullscreen rebuilt earlier) */
@@ -1540,8 +2294,27 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     free(renderer->bar_row_shade);
     free(renderer->bar_percussive_copy);
     sr_tempo_map_free(&renderer->tempo_map);
+    free_lyrics_vis(renderer);
+    sr_lyrics_free(&renderer->lyrics);
 
     free(renderer);
+}
+
+void sr_renderer_set_lyrics(SRRenderer *renderer, const SRLyrics *lyrics) {
+    if (!renderer) return;
+    free_lyrics_vis(renderer);
+    sr_lyrics_free(&renderer->lyrics);
+    renderer->lyrics_time_ms = 0.0;
+    renderer->lyrics_last_time_ms = -1.0;
+    if (lyrics && lyrics->line_count > 0) {
+        sr_lyrics_copy(&renderer->lyrics, lyrics);
+    }
+    renderer->cache_valid = false;
+}
+
+void sr_renderer_set_lyrics_time(SRRenderer *renderer, double position_ms) {
+    if (!renderer) return;
+    renderer->lyrics_time_ms = (position_ms > 0.0) ? position_ms : 0.0;
 }
 
 void sr_renderer_set_fps(SRRenderer *renderer, int fps) {
@@ -1572,9 +2345,13 @@ void sr_renderer_set_track(SRRenderer *renderer, const SRTrackInfo *info) {
     sr_strlcpy(renderer->track_album, info->album, sizeof(renderer->track_album));
     renderer->current_duration_ms = info->duration_ms;
 
-    /* Reset tempo map state until analyzed for this track */
+    /* Reset tempo map & lyrics state until loaded for this track */
     sr_tempo_map_free(&renderer->tempo_map);
     renderer->tempo_position_sec = 0.0;
+    free_lyrics_vis(renderer);
+    sr_lyrics_free(&renderer->lyrics);
+    renderer->lyrics_time_ms = 0.0;
+    renderer->lyrics_last_time_ms = -1.0;
 
     /* Resize cover art with aspect ratio preservation (gamma-correct sRGB) */
     renderer->cover_size = renderer->layout.cover_size;
@@ -1987,6 +2764,11 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         format_time_str(renderer->current_position_ms, elapsed_str, sizeof(elapsed_str));
         draw_time_str(fb, renderer, renderer->prog_x, renderer->time_y,
                       elapsed_str, renderer->colors.text, 0.58f);
+    }
+
+    /* Draw live Editorial Lyrics Folio */
+    if (renderer->lyrics_visible) {
+        draw_lyrics_folio(renderer, fb);
     }
 
     /* Draw minimal bouncing beat bars in spectrogram header right beside the chromagram */
