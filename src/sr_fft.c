@@ -174,6 +174,24 @@ static void compute_frequency_mapping(SRSpectrum *spectrum) {
 
 /* ===== Public API ===== */
 
+static float compute_bar_boost_db(float f, const SRSpectrumElements *el,
+                                  float onset_b, float sustain_b,
+                                  float tonal_b, float broadband_b) {
+    float w_kick   = band_weight_log(f, 32.0f,  42.0f,   125.0f,  210.0f);
+    float w_bass   = band_weight_log(f, 32.0f,  45.0f,   155.0f,  260.0f);
+    float w_chords = band_weight_log(f, 130.0f, 200.0f, 3400.0f, 5200.0f);
+    float w_snare  = band_weight_log(f, 180.0f, 260.0f, 4800.0f, 7000.0f);
+    float w_hats   = band_weight_log(f, 4200.0f, 6200.0f, 15000.0f, 20000.0f);
+
+    float boost_db =
+        w_kick   * el->kick_boost_db   * clampf_fft(onset_b * 2.5f + 0.20f, 0.0f, 1.0f) +
+        w_bass   * el->bass_boost_db   * sustain_b +
+        w_chords * el->chords_boost_db * clampf_fft(0.35f * sustain_b + 2.2f * tonal_b, 0.0f, 1.0f) +
+        w_snare  * el->snare_boost_db  * clampf_fft(onset_b * 2.5f * broadband_b + 0.15f, 0.0f, 1.0f) +
+        w_hats   * el->hats_boost_db   * clampf_fft(onset_b * 2.5f + 0.25f * broadband_b, 0.0f, 1.0f);
+    return clampf_fft(boost_db, 0.0f, 7.0f);
+}
+
 SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     /* Validate fft_size is power of 2 */
     if (fft_size <= 0 || (fft_size & (fft_size - 1)) != 0 || num_bars <= 0) {
@@ -192,6 +210,7 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     spectrum->sample_rate = sample_rate;
     spectrum->channels = 2;
     spectrum->smoothing = 0.7f;
+    spectrum->mode = SR_SPECTRUM_PSYCHOACOUSTIC;
     spectrum->min_db = -55.0f;
     spectrum->max_db = -5.0f;
     spectrum->elements.harmonic_ratio = 0.5f;
@@ -249,6 +268,11 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
     spectrum->bar_broadband = calloc(nb, sizeof(float));
     spectrum->bar_perc_score = calloc(nb, sizeof(float));
     spectrum->bar_harm_score = calloc(nb, sizeof(float));
+    spectrum->bar_bark = calloc(nb, sizeof(float));
+    spectrum->mask_kernel = calloc(nb * nb, sizeof(float));
+    spectrum->bar_ema_db = calloc(nb, sizeof(float));
+    spectrum->bar_tonality = calloc(nb, sizeof(float));
+    spectrum->bar_q = calloc(nb, sizeof(float));
 
     if (!spectrum->magnitude || !spectrum->bar_smoothed || !spectrum->bar_temp ||
         !spectrum->bars || !spectrum->bar_bin_lo || !spectrum->bar_bin_hi ||
@@ -257,17 +281,45 @@ SRSpectrum *sr_spectrum_create(int fft_size, int num_bars, int sample_rate) {
         !spectrum->bar_raw_db || !spectrum->bar_norm_x || !spectrum->bar_h_med ||
         !spectrum->bar_p_med || !spectrum->bar_onset || !spectrum->bar_tonal ||
         !spectrum->bar_sustain || !spectrum->bar_broadband ||
-        !spectrum->bar_perc_score || !spectrum->bar_harm_score) {
+        !spectrum->bar_perc_score || !spectrum->bar_harm_score ||
+        !spectrum->bar_bark || !spectrum->mask_kernel ||
+        !spectrum->bar_ema_db || !spectrum->bar_tonality || !spectrum->bar_q) {
         sr_set_error("Failed to allocate spectrum arrays");
         sr_spectrum_destroy(spectrum);
         return NULL;
     }
+
+    for (int i = 0; i < num_bars; i++) {
+        spectrum->bar_ema_db[i] = spectrum->min_db;
+    }
+    spectrum->bg_floor_db = spectrum->min_db;
+    spectrum->bg_floor_init = false;
 
     /* Initialize window function */
     compute_hann_window(spectrum->window, fft_size);
 
     /* Compute frequency-to-bar mapping */
     compute_frequency_mapping(spectrum);
+
+    /* Precompute Bark scale & asymmetric simultaneous masking spreading matrix */
+    for (int i = 0; i < num_bars; i++) {
+        float f = spectrum->bar_freq[i];
+        float r75 = f / 7500.0f;
+        spectrum->bar_bark[i] = 13.0f * atanf(0.00076f * f) + 3.5f * atanf(r75 * r75);
+    }
+    for (int i = 0; i < num_bars; i++) {
+        float zi = spectrum->bar_bark[i];
+        for (int j = 0; j < num_bars; j++) {
+            if (i == j) {
+                spectrum->mask_kernel[(size_t)i * nb + (size_t)j] = 0.0f;
+            } else {
+                float delta = zi - spectrum->bar_bark[j];
+                float slope = (delta > 0.0f) ? 12.0f : 27.0f;
+                spectrum->mask_kernel[(size_t)i * nb + (size_t)j] =
+                    powf(10.0f, (-10.0f - slope * fabsf(delta)) / 10.0f);
+            }
+        }
+    }
 
     SR_LOG_DEBUG("Created spectrum analyzer: %d-point FFT, %d bars", fft_size, num_bars);
 
@@ -308,6 +360,11 @@ void sr_spectrum_destroy(SRSpectrum *spectrum) {
     free(spectrum->bar_broadband);
     free(spectrum->bar_perc_score);
     free(spectrum->bar_harm_score);
+    free(spectrum->bar_bark);
+    free(spectrum->mask_kernel);
+    free(spectrum->bar_ema_db);
+    free(spectrum->bar_tonality);
+    free(spectrum->bar_q);
 
     free(spectrum);
 }
@@ -328,6 +385,13 @@ void sr_spectrum_set_db_range(SRSpectrum *spectrum, float min_db, float max_db) 
     if (!spectrum) return;
     spectrum->min_db = min_db;
     spectrum->max_db = max_db;
+}
+
+void sr_spectrum_set_mode(SRSpectrum *spectrum, SRSpectrumMode mode) {
+    if (!spectrum) return;
+    spectrum->mode = (mode == SR_SPECTRUM_SIMPLE)
+                         ? SR_SPECTRUM_SIMPLE
+                         : SR_SPECTRUM_PSYCHOACOUSTIC;
 }
 
 void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_samples) {
@@ -451,6 +515,34 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
                    spectrum->bar_eq_db[bar];
         raw_db[bar] = db;
         x[bar] = clampf_fft((db - spectrum->min_db) / db_range, 0.0f, 1.0f);
+
+        if (spectrum->mode == SR_SPECTRUM_PSYCHOACOUSTIC) {
+            /* Per-bar FFT spectral tonality (1 - SFM) over at least 5 bins centered on the bar */
+            int tk0 = (int)floorf(lo);
+            int tk1 = (int)ceilf(hi);
+            int mid_k = (int)lroundf(0.5f * (lo + hi));
+            if (tk1 - tk0 + 1 < 5) {
+                tk0 = mid_k - 2;
+                tk1 = mid_k + 2;
+            }
+            if (tk0 < 1) tk0 = 1;
+            if (tk1 > max_bin) tk1 = max_bin;
+            int tcnt = tk1 - tk0 + 1;
+            if (tcnt >= 2) {
+                double sum_ln = 0.0, sum_p = 0.0;
+                for (int k = tk0; k <= tk1; k++) {
+                    float p = spectrum->magnitude[k] * spectrum->magnitude[k] + 1e-12f;
+                    sum_ln += log((double)p);
+                    sum_p += (double)p;
+                }
+                double gm = exp(sum_ln / (double)tcnt);
+                double am = sum_p / (double)tcnt;
+                float sfm = (am > 1e-12) ? (float)(gm / am) : 1.0f;
+                spectrum->bar_tonality[bar] = clampf_fft(1.0f - sfm, 0.0f, 1.0f);
+            } else {
+                spectrum->bar_tonality[bar] = 0.0f;
+            }
+        }
     }
 
     /* 3. Update FPS-independent rolling HPSS ring buffer (~162 ms window) */
@@ -842,52 +934,162 @@ void sr_spectrum_analyze(SRSpectrum *spectrum, const float *samples, int num_sam
     el->snare_boost_db  = el->snare  * 5.0f;
     el->hats_boost_db   = el->hats   * 4.5f;
 
-    /* 7. Apply selective per-bar perceptual enhancement & smoothing */
-    float smoothing = spectrum->smoothing;
-    float attack_alpha = 0.0f;
-    float decay_alpha = 0.0f;
-    if (smoothing > 0.0f) {
-        decay_alpha = powf(fminf(0.92f, smoothing * 0.86f), fps_scale);
-        attack_alpha = powf(smoothing * 0.12f, fps_scale);
+    /* 7. Bar height mapping & smoothing */
+    if (spectrum->mode == SR_SPECTRUM_SIMPLE) {
+        /* Legacy simple dB + salience clarity-dip mapping */
+        float smoothing = spectrum->smoothing;
+        float attack_alpha = 0.0f;
+        float decay_alpha = 0.0f;
+        if (smoothing > 0.0f) {
+            decay_alpha = powf(fminf(0.92f, smoothing * 0.86f), fps_scale);
+            attack_alpha = powf(smoothing * 0.12f, fps_scale);
+        }
+
+        for (int b = 0; b < n; b++) {
+            float boost_db = compute_bar_boost_db(
+                spectrum->bar_freq[b], el, onset[b], sustain[b], tonal[b], broadband[b]);
+
+            float salience = perc_score[b] + harm_score[b];
+            if (salience > 1.0f) salience = 1.0f;
+            float clarity_dip = -2.0f * (1.0f - salience);
+
+            float normalized = (raw_db[b] + boost_db + clarity_dip - spectrum->min_db) / db_range;
+            normalized = clampf_fft(normalized, 0.0f, 1.0f);
+            normalized = powf(normalized, 1.22f);
+
+            float prev = spectrum->bar_smoothed[b];
+            float alpha = (normalized > prev) ? attack_alpha : decay_alpha;
+            spectrum->bar_smoothed[b] = normalized * (1.0f - alpha) + prev * alpha;
+        }
+
+        /* Subtle 1-pass spatial smoothing [0.06, 0.88, 0.06] with clamped edges */
+        for (int bar = 0; bar < n; bar++) {
+            float left = spectrum->bar_smoothed[bar > 0 ? bar - 1 : 0];
+            float center = spectrum->bar_smoothed[bar];
+            float right = spectrum->bar_smoothed[bar < n - 1 ? bar + 1 : n - 1];
+            spectrum->bar_temp[bar] = 0.06f * left + 0.88f * center + 0.06f * right;
+        }
+        memcpy(spectrum->bars, spectrum->bar_temp, (size_t)n * sizeof(float));
+    } else {
+        /* Psychoacoustic foreground shaping: asymmetric Bark masking, tonality,
+         * harmonic fundamental support, transient novelty, and adaptive figure-ground contrast */
+        float *p_lin = spectrum->bar_norm_x; /* Reuse scratch safely (HPSS & elements done) */
+        float *q_vals = spectrum->bar_q;
+        float *q_sorted = spectrum->bar_temp;
+        float max_raw_db = -120.0f;
+        for (int b = 0; b < n; b++) {
+            p_lin[b] = powf(10.0f, clampf_fft(raw_db[b], -120.0f, 12.0f) * 0.1f);
+            if (raw_db[b] > max_raw_db) max_raw_db = raw_db[b];
+        }
+
+        float min_f = spectrum->bar_freq[0];
+        float max_f = spectrum->bar_freq[n - 1];
+        float log_span = (max_f > min_f && min_f > 0.0f) ? logf(max_f / min_f) : 1.0f;
+        float ema_alpha = expf(-dt / 0.120f);
+        float attack_alpha = expf(-dt / 0.015f);
+        float decay_alpha = expf(-dt / 0.140f);
+        if (spectrum->smoothing <= 0.001f) {
+            attack_alpha = 0.0f;
+            decay_alpha = 0.0f;
+        }
+
+        for (int b = 0; b < n; b++) {
+            float f = spectrum->bar_freq[b];
+            float boost_db = compute_bar_boost_db(
+                f, el, onset[b], sustain[b], tonal[b], broadband[b]);
+
+            /* Simultaneous masking threshold M_b (asymmetric Bark spreading) */
+            const float *mk = spectrum->mask_kernel + (size_t)b * (size_t)n;
+            float mask_pow = 1e-12f;
+            for (int j = 0; j < n; j++) {
+                mask_pow += p_lin[j] * mk[j];
+            }
+            float m_db = 10.0f * log10f(mask_pow);
+
+            /* Harmonic fundamental support H_b from 2f, 3f, 4f */
+            float h_sup = 0.0f;
+            if (f <= 4200.0f && min_f > 0.0f) {
+                float w_sum = 0.0f;
+                static const float mults[3] = { 2.0f, 3.0f, 4.0f };
+                static const float hw[3] = { 0.50f, 0.333333f, 0.25f };
+                for (int m = 0; m < 3; m++) {
+                    float hf = f * mults[m];
+                    if (hf > max_f) break;
+                    int hi = (int)lroundf((logf(hf / min_f) / log_span) * (float)(n - 1));
+                    if (hi < 0 || hi >= n) continue;
+                    float loc_med_db = spectrum->min_db + p_med[hi] * db_range;
+                    float prom = clampf_fft((raw_db[hi] - loc_med_db) / 10.0f, 0.0f, 1.0f);
+                    h_sup += hw[m] * prom * spectrum->bar_tonality[hi];
+                    w_sum += hw[m];
+                }
+                if (w_sum > 0.0f) h_sup /= w_sum;
+            }
+
+            /* Transient novelty F_b relative to 120ms EMA */
+            float prev_ema = spectrum->bar_ema_db[b];
+            float cur_ema = raw_db[b] * (1.0f - ema_alpha) + prev_ema * ema_alpha;
+            spectrum->bar_ema_db[b] = cur_ema;
+            float f_nov = clampf_fft((raw_db[b] - prev_ema) / 12.0f, 0.0f, 1.0f);
+
+            float mask_pen = m_db - raw_db[b];
+            if (mask_pen < 0.0f) mask_pen = 0.0f;
+
+            q_vals[b] = raw_db[b] +
+                        5.5f * spectrum->bar_tonality[b] +
+                        4.5f * h_sup +
+                        6.5f * f_nov +
+                        0.45f * boost_db -
+                        0.85f * mask_pen;
+            q_sorted[b] = q_vals[b];
+        }
+
+        /* Update adaptive background floor: 500ms EMA of 65th percentile of Q */
+        for (int i = 1; i < n; i++) {
+            float key = q_sorted[i];
+            int j = i - 1;
+            while (j >= 0 && q_sorted[j] > key) {
+                q_sorted[j + 1] = q_sorted[j];
+                j--;
+            }
+            q_sorted[j + 1] = key;
+        }
+        int p65_idx = (int)lroundf((float)(n - 1) * 0.65f);
+        if (p65_idx < 0) p65_idx = 0;
+        if (p65_idx >= n) p65_idx = n - 1;
+        float q65 = q_sorted[p65_idx];
+
+        if (max_raw_db > spectrum->min_db + 3.0f) {
+            if (!spectrum->bg_floor_init) {
+                spectrum->bg_floor_db = q65;
+                spectrum->bg_floor_init = true;
+            } else {
+                float bg_alpha = expf(-dt / 0.500f);
+                spectrum->bg_floor_db = q65 * (1.0f - bg_alpha) + spectrum->bg_floor_db * bg_alpha;
+            }
+        }
+
+        for (int b = 0; b < n; b++) {
+            float r_rel = q_vals[b] - spectrum->bg_floor_db;
+            float fg = 1.0f / (1.0f + expf(-clampf_fft((r_rel - 3.5f) / 5.2f, -12.0f, 12.0f)));
+            float abs_gate = clampf_fft((raw_db[b] - (spectrum->min_db + 2.0f)) / 14.0f, 0.0f, 1.0f);
+            float level_floor = clampf_fft((raw_db[b] - spectrum->min_db) / db_range, 0.0f, 1.0f);
+            float normalized = fg * abs_gate * (0.25f + 0.75f * powf(level_floor, 0.55f));
+            normalized = clampf_fft(normalized, 0.0f, 1.0f);
+
+            float prev = spectrum->bar_smoothed[b];
+            float alpha = (normalized > prev) ? attack_alpha : decay_alpha;
+            spectrum->bar_smoothed[b] = normalized * (1.0f - alpha) + prev * alpha;
+        }
+
+        /* Gentle 1-pass spatial smoothing [0.04, 0.92, 0.04] with clamped edges */
+        for (int bar = 0; bar < n; bar++) {
+            float left = spectrum->bar_smoothed[bar > 0 ? bar - 1 : 0];
+            float center = spectrum->bar_smoothed[bar];
+            float right = spectrum->bar_smoothed[bar < n - 1 ? bar + 1 : n - 1];
+            spectrum->bar_temp[bar] = 0.04f * left + 0.92f * center + 0.04f * right;
+        }
+        memcpy(spectrum->bars, spectrum->bar_temp, (size_t)n * sizeof(float));
     }
-
-    for (int b = 0; b < n; b++) {
-        float f = spectrum->bar_freq[b];
-        float w_kick   = band_weight_log(f, 32.0f,  42.0f,   125.0f,  210.0f);
-        float w_bass   = band_weight_log(f, 32.0f,  45.0f,   155.0f,  260.0f);
-        float w_chords = band_weight_log(f, 130.0f, 200.0f, 3400.0f, 5200.0f);
-        float w_snare  = band_weight_log(f, 180.0f, 260.0f, 4800.0f, 7000.0f);
-        float w_hats   = band_weight_log(f, 4200.0f, 6200.0f, 15000.0f, 20000.0f);
-
-        float boost_db =
-            w_kick   * el->kick_boost_db   * clampf_fft(onset[b] * 2.5f + 0.20f, 0.0f, 1.0f) +
-            w_bass   * el->bass_boost_db   * sustain[b] +
-            w_chords * el->chords_boost_db * clampf_fft(0.35f * sustain[b] + 2.2f * tonal[b], 0.0f, 1.0f) +
-            w_snare  * el->snare_boost_db  * clampf_fft(onset[b] * 2.5f * broadband[b] + 0.15f, 0.0f, 1.0f) +
-            w_hats   * el->hats_boost_db   * clampf_fft(onset[b] * 2.5f + 0.25f * broadband[b], 0.0f, 1.0f);
-        boost_db = clampf_fft(boost_db, 0.0f, 7.0f);
-
-        float salience = perc_score[b] + harm_score[b];
-        if (salience > 1.0f) salience = 1.0f;
-        float clarity_dip = -2.0f * (1.0f - salience);
-
-        float normalized = (raw_db[b] + boost_db + clarity_dip - spectrum->min_db) / db_range;
-        normalized = clampf_fft(normalized, 0.0f, 1.0f);
-        normalized = powf(normalized, 1.22f);
-
-        float prev = spectrum->bar_smoothed[b];
-        float alpha = (normalized > prev) ? attack_alpha : decay_alpha;
-        spectrum->bar_smoothed[b] = normalized * (1.0f - alpha) + prev * alpha;
-    }
-
-    /* Subtle 1-pass spatial smoothing [0.06, 0.88, 0.06] with clamped edges */
-    for (int bar = 0; bar < n; bar++) {
-        float left = spectrum->bar_smoothed[bar > 0 ? bar - 1 : 0];
-        float center = spectrum->bar_smoothed[bar];
-        float right = spectrum->bar_smoothed[bar < n - 1 ? bar + 1 : n - 1];
-        spectrum->bar_temp[bar] = 0.06f * left + 0.88f * center + 0.06f * right;
-    }
-    memcpy(spectrum->bars, spectrum->bar_temp, (size_t)n * sizeof(float));
 }
 
 const float *sr_spectrum_get_bars(SRSpectrum *spectrum) {
@@ -918,6 +1120,11 @@ void sr_spectrum_reset(SRSpectrum *spectrum) {
     memset(spectrum->hpss_ring, 0, (size_t)HPSS_TIME_SLICES * nb * sizeof(float));
     spectrum->hpss_head = 0;
     spectrum->hpss_count = 0;
+    for (int i = 0; i < spectrum->num_bars; i++) {
+        spectrum->bar_ema_db[i] = spectrum->min_db;
+    }
+    spectrum->bg_floor_db = spectrum->min_db;
+    spectrum->bg_floor_init = false;
     spectrum->hpss_slice_accum = 0.0f;
     memset(spectrum->bar_prev_slice, 0, nb * sizeof(float));
     memset(spectrum->bar_percussive, 0, nb * sizeof(float));

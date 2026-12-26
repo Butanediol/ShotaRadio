@@ -77,6 +77,14 @@ typedef enum SRPixelFormat {
     SR_PIX_FMT_YUV444P,           /* Planar YUV 4:4:4 (full chroma resolution) */
 } SRPixelFormat;
 
+/* ===== Spectrum Mapping Modes ===== */
+
+/** Spectrum bar height mapping model */
+typedef enum SRSpectrumMode {
+    SR_SPECTRUM_PSYCHOACOUSTIC = 0, /* Multi-feature psychoacoustic foreground shaping (default) */
+    SR_SPECTRUM_SIMPLE,             /* Legacy simple dB + salience clarity-dip mapping */
+} SRSpectrumMode;
+
 /* ===== Opaque Types ===== */
 
 /** Opaque handle for the radio instance */
@@ -139,6 +147,7 @@ typedef struct SRConfig {
     int fft_size;                 /* FFT window size (default: 2048) */
     int spectrum_bars;            /* Number of spectrum bars (default: 64) */
     float spectrum_smoothing;     /* Temporal smoothing 0.0-1.0 (default: 0.7) */
+    SRSpectrumMode spectrum_mode; /* Spectrum mapping model (default: SR_SPECTRUM_PSYCHOACOUSTIC) */
 
     /* Visual settings */
     const char *font_path;        /* Path to TTF font file (required) */
@@ -218,6 +227,23 @@ SR_API const char *sr_pixel_format_name(SRPixelFormat fmt);
  * @return true if valid, false otherwise
  */
 SR_API bool sr_pixel_format_from_name(const char *name, SRPixelFormat *out_fmt);
+
+/**
+ * Get the canonical string name for a spectrum mapping mode ("psychoacoustic", "simple").
+ *
+ * @param mode Spectrum mode enum value
+ * @return Canonical name string, or NULL if unknown
+ */
+SR_API const char *sr_spectrum_mode_name(SRSpectrumMode mode);
+
+/**
+ * Parse a spectrum mapping mode name (case-insensitive).
+ *
+ * @param name Mode name ("psychoacoustic", "simple")
+ * @param out_mode Output spectrum mode enum value
+ * @return true if valid, false otherwise
+ */
+SR_API bool sr_spectrum_mode_from_name(const char *name, SRSpectrumMode *out_mode);
 
 /* ===== Lifecycle Functions ===== */
 

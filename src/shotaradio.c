@@ -121,6 +121,7 @@ SRConfig sr_config_default(void) {
     config.fft_size = 2048;
     config.spectrum_bars = 64;
     config.spectrum_smoothing = 0.7f;
+    config.spectrum_mode = SR_SPECTRUM_PSYCHOACOUSTIC;
 
     config.font_path = NULL;  /* Must be set by user */
 
@@ -180,6 +181,29 @@ bool sr_pixel_format_from_name(const char *name, SRPixelFormat *out_fmt) {
     return false;
 }
 
+const char *sr_spectrum_mode_name(SRSpectrumMode mode) {
+    switch (mode) {
+        case SR_SPECTRUM_PSYCHOACOUSTIC: return "psychoacoustic";
+        case SR_SPECTRUM_SIMPLE:         return "simple";
+        default:                         return NULL;
+    }
+}
+
+bool sr_spectrum_mode_from_name(const char *name, SRSpectrumMode *out_mode) {
+    if (!name || !out_mode) return false;
+
+    if (sr_strieq(name, "psychoacoustic")) {
+        *out_mode = SR_SPECTRUM_PSYCHOACOUSTIC;
+        return true;
+    }
+    if (sr_strieq(name, "simple")) {
+        *out_mode = SR_SPECTRUM_SIMPLE;
+        return true;
+    }
+
+    return false;
+}
+
 /* ===== Lifecycle Functions ===== */
 
 SRRadio *sr_radio_create(const SRConfig *config) {
@@ -227,6 +251,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
     }
     sr_spectrum_set_smoothing(radio->spectrum, config->spectrum_smoothing);
     sr_spectrum_set_channels(radio->spectrum, config->audio_channels);
+    sr_spectrum_set_mode(radio->spectrum, config->spectrum_mode);
 
     /* Create renderer */
     radio->renderer = sr_renderer_create(

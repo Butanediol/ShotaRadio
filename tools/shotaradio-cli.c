@@ -14,6 +14,7 @@
  *   -s, --shuffle         Enable shuffle mode
  *   -l, --loop            Enable repeat/loop mode
  *   -b, --bars <n>        Number of spectrum bars (default: 64)
+ *       --spectrum-mode <mode>  Spectrum mapping model: psychoacoustic (default), simple
  *   -v, --verbose         Enable verbose logging
  *       --no-dynamic-colors  Disable dynamic color extraction from cover art
  *       --no-realtime     Disable frame pacing (max speed for file output)
@@ -77,6 +78,7 @@ static void print_usage(const char *progname) {
         "  -s, --shuffle         Enable shuffle mode\n"
         "  -l, --loop            Enable repeat/loop mode\n"
         "  -b, --bars <n>        Number of spectrum bars (default: 64)\n"
+        "      --spectrum-mode <mode>  Spectrum mapping model: psychoacoustic (default), simple\n"
         "      --help            Print this help and exit\n"
         "  -v, --verbose         Enable verbose logging\n"
         "      --no-dynamic-colors  Disable dynamic color extraction from cover art\n"
@@ -131,7 +133,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
 
-    enum { OPT_HELP = 1000 };
+    enum { OPT_HELP = 1000, OPT_SPECTRUM_MODE };
 
     /* Parse options */
     int width = 1920;
@@ -142,6 +144,7 @@ int main(int argc, char *argv[]) {
     bool shuffle = false;
     bool loop = false;
     int bars = 64;
+    SRSpectrumMode spectrum_mode = SR_SPECTRUM_PSYCHOACOUSTIC;
     bool verbose = false;
     bool dynamic_colors = true;  /* Enabled by default */
     bool realtime = true;  /* Enabled by default for streaming */
@@ -155,6 +158,7 @@ int main(int argc, char *argv[]) {
         {"shuffle", no_argument,       NULL, 's'},
         {"loop",    no_argument,       NULL, 'l'},
         {"bars",    required_argument, NULL, 'b'},
+        {"spectrum-mode", required_argument, NULL, OPT_SPECTRUM_MODE},
         {"verbose", no_argument,       NULL, 'v'},
         {"no-dynamic-colors", no_argument, NULL, 'D'},
         {"no-realtime", no_argument,   NULL, 'R'},
@@ -192,6 +196,12 @@ int main(int argc, char *argv[]) {
                 break;
             case 'b':
                 bars = atoi(optarg);
+                break;
+            case OPT_SPECTRUM_MODE:
+                if (!sr_spectrum_mode_from_name(optarg, &spectrum_mode)) {
+                    fprintf(stderr, "Error: Unsupported spectrum mode '%s' (supported: psychoacoustic, simple)\n", optarg);
+                    return 1;
+                }
                 break;
             case 'v':
                 verbose = true;
@@ -280,6 +290,7 @@ int main(int argc, char *argv[]) {
     config.pixel_format = pixel_format;
     config.font_path = font_path;
     config.spectrum_bars = bars;
+    config.spectrum_mode = spectrum_mode;
     config.layout = sr_layout_default(width, height);
     config.enable_dynamic_colors = dynamic_colors;
     config.realtime = realtime;
@@ -321,6 +332,9 @@ int main(int argc, char *argv[]) {
     }
     if (loop) {
         fprintf(stderr, "[shotaradio] Loop enabled\n");
+    }
+    if (spectrum_mode != SR_SPECTRUM_PSYCHOACOUSTIC) {
+        fprintf(stderr, "[shotaradio] Spectrum mode: %s\n", sr_spectrum_mode_name(spectrum_mode));
     }
     if (!dynamic_colors) {
         fprintf(stderr, "[shotaradio] Dynamic colors disabled\n");

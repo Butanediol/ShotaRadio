@@ -70,6 +70,7 @@ CLI options:
 - `--help` - Show help
 - `-r, --fps <n>` - Frames per second (default: 30)
 - `-p, --pix-fmt <fmt>` - Output video pixel format: `yuv420p` (default), `nv12`, `rgba`, `yuv444p`
+- `--spectrum-mode <mode>` - Spectrum bar mapping model: `psychoacoustic` (default), `simple`
 - `-s, --shuffle` - Enable shuffle mode
 - `-l, --loop` - Enable repeat/loop mode
 - `--no-realtime` - Disable realtime frame pacing (max speed for file output)

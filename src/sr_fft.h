@@ -6,6 +6,7 @@
 #ifndef SR_FFT_H
 #define SR_FFT_H
 
+#include <shotaradio/shotaradio.h>
 #include <fftw3.h>
 #include <stdbool.h>
 
@@ -91,6 +92,15 @@ typedef struct SRSpectrum {
     float *bar_perc_score;
     float *bar_harm_score;
 
+    /* Perceptual foreground shaping buffers (Bark masking, tonality, novelty, adaptive floor) */
+    float *bar_bark;
+    float *mask_kernel;
+    float *bar_ema_db;
+    float *bar_tonality;
+    float *bar_q;
+    float bg_floor_db;
+    bool bg_floor_init;
+
     /* Detected & enhanced musical elements */
     SRSpectrumElements elements;
 
@@ -103,6 +113,7 @@ typedef struct SRSpectrum {
 
     /* Parameters */
     float smoothing;           /* Temporal smoothing factor (0.0 - 1.0) */
+    SRSpectrumMode mode;       /* Bar height mapping model */
     float min_db;              /* Minimum dB for scaling (e.g., -55) */
     float max_db;              /* Maximum dB for scaling (e.g., -5) */
     int sample_rate;           /* For frequency calculations */
@@ -143,6 +154,14 @@ void sr_spectrum_set_channels(SRSpectrum *spectrum, int channels);
  * @param max_db Maximum dB (e.g., -5)
  */
 void sr_spectrum_set_db_range(SRSpectrum *spectrum, float min_db, float max_db);
+
+/**
+ * Set spectrum bar height mapping mode.
+ *
+ * @param spectrum Analyzer instance
+ * @param mode SR_SPECTRUM_PSYCHOACOUSTIC (default) or SR_SPECTRUM_SIMPLE
+ */
+void sr_spectrum_set_mode(SRSpectrum *spectrum, SRSpectrumMode mode);
 
 /**
  * Process audio samples and update spectrum.
