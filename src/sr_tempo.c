@@ -80,6 +80,10 @@ typedef struct SRHopFeatures {
     float *low_flux;
     float *mid_flux;
     float *high_flux;
+    float *sub_power;  /* 35-120 Hz power sum */
+    float *bass_power; /* 120-250 Hz power sum */
+    float *mid_power;  /* 250-2500 Hz power sum */
+    float *high_power; /* 2500-10000 Hz power sum */
     int count;
 } SRHopFeatures;
 
@@ -128,7 +132,13 @@ typedef struct SRBeatFeatures {
     float *harm;
     float *duple;
     float *triplet;
+    float *db_L;
+    float *db_B;
+    float *db_M;
+    float *db_H;
+    float *beat_power;
     float (*chroma)[12];
+    double *beat_times; /* Optional arbitrary beat timestamps (NULL if uniform grid) */
     int num_beats;
     double first_beat_sec;
     double spb;
@@ -186,6 +196,10 @@ static void hop_features_free(SRHopFeatures *hf) {
     free(hf->low_flux);
     free(hf->mid_flux);
     free(hf->high_flux);
+    free(hf->sub_power);
+    free(hf->bass_power);
+    free(hf->mid_power);
+    free(hf->high_power);
     memset(hf, 0, sizeof(*hf));
 }
 
@@ -196,7 +210,13 @@ static void beat_features_free(SRBeatFeatures *bf) {
     free(bf->harm);
     free(bf->duple);
     free(bf->triplet);
+    free(bf->db_L);
+    free(bf->db_B);
+    free(bf->db_M);
+    free(bf->db_H);
+    free(bf->beat_power);
     free(bf->chroma);
+    free(bf->beat_times);
     memset(bf, 0, sizeof(*bf));
 }
 
@@ -252,6 +272,42 @@ static float slice_rms_db(const float *samples, int num_frames, int s0, int s1) 
     }
     double rms = sqrt(sum / (double)n);
     return (float)(20.0 * log10(rms + 1e-12));
+}
+
+static int compare_float_asc(const void *a, const void *b) {
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+    if (fa < fb) return -1;
+    if (fa > fb) return 1;
+    return 0;
+}
+
+static float float_median_qsort(const float *src, int n, float *scratch) {
+    if (n <= 0) return 0.0f;
+    memcpy(scratch, src, (size_t)n * sizeof(float));
+    qsort(scratch, (size_t)n, sizeof(float), compare_float_asc);
+    if ((n & 1) == 1) return scratch[n / 2];
+    return 0.5f * (scratch[n / 2 - 1] + scratch[n / 2]);
+}
+
+static void robust_zscore(const float *src, float *dst, int n, float *scratch) {
+    if (n <= 0) return;
+    if (n == 1) { dst[0] = 0.0f; return; }
+    float med = float_median_qsort(src, n, scratch);
+    for (int i = 0; i < n; i++) {
+        scratch[i] = fabsf(src[i] - med);
+    }
+    qsort(scratch, (size_t)n, sizeof(float), compare_float_asc);
+    float mad = ((n & 1) == 1) ? scratch[n / 2] : (0.5f * (scratch[n / 2 - 1] + scratch[n / 2]));
+    float scale = 1.4826f * mad + 1e-6f;
+    for (int i = 0; i < n; i++) {
+        float z = (src[i] - med) / scale;
+        dst[i] = clampf_t(z, -3.0f, 3.0f);
+    }
+}
+
+static inline float sigmoid_f(float x) {
+    return 1.0f / (1.0f + expf(-clampf_t(x, -12.0f, 12.0f)));
 }
 
 static float float_median(float *vals, int n) {
@@ -341,8 +397,14 @@ static bool find_onsets(const float *samples, int samplerate, int num_frames,
     out_hf->low_flux = calloc((size_t)num_hops, sizeof(float));
     out_hf->mid_flux = calloc((size_t)num_hops, sizeof(float));
     out_hf->high_flux = calloc((size_t)num_hops, sizeof(float));
+    out_hf->sub_power = calloc((size_t)num_hops, sizeof(float));
+    out_hf->bass_power = calloc((size_t)num_hops, sizeof(float));
+    out_hf->mid_power = calloc((size_t)num_hops, sizeof(float));
+    out_hf->high_power = calloc((size_t)num_hops, sizeof(float));
     if (!out_hf->odf || !out_hf->low_energy || !out_hf->low_flux ||
-        !out_hf->mid_flux || !out_hf->high_flux) {
+        !out_hf->mid_flux || !out_hf->high_flux ||
+        !out_hf->sub_power || !out_hf->bass_power ||
+        !out_hf->mid_power || !out_hf->high_power) {
         hop_features_free(out_hf);
         return false;
     }
@@ -419,6 +481,21 @@ static bool find_onsets(const float *samples, int samplerate, int num_frames,
     if (b_hi_lo < 1) b_hi_lo = 1;
     if (b_hi_hi >= ONSET_NBINS) b_hi_hi = ONSET_NBINS - 1;
 
+    /* 4 downbeat separation bands: L (35-120), B (120-250), M (250-2500), H (2500-10000) */
+    int p_sub_lo = (int)floorf(35.0f / bin_hz);
+    int p_sub_hi = (int)ceilf(120.0f / bin_hz);
+    int p_bas_lo = p_sub_hi + 1;
+    int p_bas_hi = (int)ceilf(250.0f / bin_hz);
+    int p_mid_lo = p_bas_hi + 1;
+    int p_mid_hi = (int)ceilf(2500.0f / bin_hz);
+    int p_hi_lo  = p_mid_hi + 1;
+    int p_hi_hi  = (int)ceilf(10000.0f / bin_hz);
+    if (p_sub_lo < 1) p_sub_lo = 1;
+    if (p_sub_hi >= ONSET_NBINS) p_sub_hi = ONSET_NBINS - 1;
+    if (p_bas_hi >= ONSET_NBINS) p_bas_hi = ONSET_NBINS - 1;
+    if (p_mid_hi >= ONSET_NBINS) p_mid_hi = ONSET_NBINS - 1;
+    if (p_hi_hi >= ONSET_NBINS) p_hi_hi = ONSET_NBINS - 1;
+
     float onset_keep[PP_HIST_LEN] = {0};
     float onset_proc[PP_HIST_LEN] = {0};
     float scratch[PP_HIST_LEN] = {0};
@@ -450,16 +527,23 @@ static bool find_onsets(const float *samples, int samplerate, int num_frames,
         float low_f = 0.0f;
         float mid_f = 0.0f;
         float hi_f = 0.0f;
+        float p_sub = 0.0f, p_bas = 0.0f, p_mid = 0.0f, p_hi = 0.0f;
 
         for (int j = 0; j < ONSET_NBINS; j++) {
             float re = fft_out[j][0];
             float im = fft_out[j][1];
-            float mag = sqrtf(re * re + im * im);
+            float pow_j = re * re + im * im;
+            float mag = sqrtf(pow_j);
             float ph = atan2f(im, re);
+
+            if (j >= p_sub_lo && j <= p_sub_hi) p_sub += pow_j;
+            else if (j >= p_bas_lo && j <= p_bas_hi) p_bas += pow_j;
+            else if (j >= p_mid_lo && j <= p_mid_hi) p_mid += pow_j;
+            else if (j >= p_hi_lo  && j <= p_hi_hi)  p_hi  += pow_j;
 
             float diff = mag - raw_oldmag[j];
             if (j >= b_low_lo && j <= b_low_hi) {
-                low_e += mag * mag;
+                low_e += pow_j;
                 if (diff > 0.0f) low_f += diff;
             }
             if (j >= b_mid_lo && j <= b_mid_hi) {
@@ -497,6 +581,10 @@ static bool find_onsets(const float *samples, int samplerate, int num_frames,
         out_hf->low_flux[hop] = low_f;
         out_hf->mid_flux[hop] = mid_f;
         out_hf->high_flux[hop] = hi_f;
+        out_hf->sub_power[hop] = p_sub;
+        out_hf->bass_power[hop] = p_bas;
+        out_hf->mid_power[hop] = p_mid;
+        out_hf->high_power[hop] = p_hi;
 
         for (int k = 0; k < PP_HIST_LEN - 1; k++) {
             onset_keep[k] = onset_keep[k + 1];
@@ -1726,22 +1814,14 @@ static void populate_meter_metadata(SRTempoInfo *info, int num, int den,
     }
 }
 
-static bool extract_beat_features(const float *samples, int num_frames, int samplerate,
-                                  const SRHopFeatures *hf,
-                                  double seg_start, double seg_end,
-                                  double bpm, double abs_offset,
-                                  SRBeatFeatures *out_bf) {
+static bool extract_beat_features_from_times(const float *samples, int num_frames, int samplerate,
+                                             const SRHopFeatures *hf,
+                                             const double *times, int num_beats,
+                                             double spb_hint, bool copy_times,
+                                             SRBeatFeatures *out_bf) {
     memset(out_bf, 0, sizeof(*out_bf));
-    double spb = 60.0 / bpm;
+    if (!times || num_beats < 8 || spb_hint <= 0.05) return false;
     double hop_rate = (double)samplerate / (double)ONSET_HOP_SIZE;
-
-    double first_beat = abs_offset;
-    while (first_beat < seg_start) first_beat += spb;
-    while (first_beat - spb >= seg_start) first_beat -= spb;
-
-    int num_beats = (int)((seg_end - first_beat) / spb);
-    if (num_beats < 8) return false;
-    if (num_beats > 2400) num_beats = 2400;
 
     out_bf->low = calloc((size_t)num_beats, sizeof(float));
     out_bf->mid = calloc((size_t)num_beats, sizeof(float));
@@ -1749,19 +1829,34 @@ static bool extract_beat_features(const float *samples, int num_frames, int samp
     out_bf->harm = calloc((size_t)num_beats, sizeof(float));
     out_bf->duple = calloc((size_t)num_beats, sizeof(float));
     out_bf->triplet = calloc((size_t)num_beats, sizeof(float));
+    out_bf->db_L = calloc((size_t)num_beats, sizeof(float));
+    out_bf->db_B = calloc((size_t)num_beats, sizeof(float));
+    out_bf->db_M = calloc((size_t)num_beats, sizeof(float));
+    out_bf->db_H = calloc((size_t)num_beats, sizeof(float));
+    out_bf->beat_power = calloc((size_t)num_beats, sizeof(float));
     out_bf->chroma = calloc((size_t)num_beats, sizeof(*out_bf->chroma));
+    if (copy_times) {
+        out_bf->beat_times = malloc((size_t)num_beats * sizeof(double));
+    }
     if (!out_bf->low || !out_bf->mid || !out_bf->odf || !out_bf->harm ||
-        !out_bf->duple || !out_bf->triplet || !out_bf->chroma) {
+        !out_bf->duple || !out_bf->triplet ||
+        !out_bf->db_L || !out_bf->db_B || !out_bf->db_M || !out_bf->db_H ||
+        !out_bf->beat_power || !out_bf->chroma || (copy_times && !out_bf->beat_times)) {
         beat_features_free(out_bf);
         return false;
     }
+    if (copy_times) {
+        memcpy(out_bf->beat_times, times, (size_t)num_beats * sizeof(double));
+    }
     out_bf->num_beats = num_beats;
-    out_bf->first_beat_sec = first_beat;
-    out_bf->spb = spb;
+    out_bf->first_beat_sec = times[0];
+    out_bf->spb = spb_hint;
 
     /* Per-beat duple (0.5T) vs triplet (T/3, 2T/3) subdivision energy */
     for (int k = 0; k < num_beats; k++) {
-        double tk = first_beat + (double)k * spb;
+        double tk = times[k];
+        double spb = (k + 1 < num_beats) ? (times[k + 1] - tk) : spb_hint;
+        if (spb < 0.08 || spb > 2.0) spb = spb_hint;
         double hw = 0.055 * spb;
         float d_val = sample_hf_max(hf->odf, hf->count, hop_rate, tk + 0.50 * spb - hw, tk + 0.50 * spb + hw) +
                       0.5f * sample_hf_max(hf->high_flux, hf->count, hop_rate, tk + 0.50 * spb - hw, tk + 0.50 * spb + hw);
@@ -1801,13 +1896,38 @@ static bool extract_beat_features(const float *samples, int num_frames, int samp
     }
 
     for (int k = 0; k < num_beats; k++) {
-        double tk = first_beat + (double)k * spb;
+        double tk = times[k];
+        double spb = (k + 1 < num_beats) ? (times[k + 1] - tk) : spb_hint;
+        if (spb < 0.08 || spb > 2.0) spb = spb_hint;
         double t0 = tk - 0.12 * spb;
         double t1 = tk + 0.18 * spb;
         out_bf->low[k] = sample_hf_max(hf->low_flux, hf->count, hop_rate, t0, t1) +
                          0.5f * sample_hf_mean(hf->low_energy, hf->count, hop_rate, t0, t1);
         out_bf->mid[k] = sample_hf_max(hf->mid_flux, hf->count, hop_rate, t0, t1);
         out_bf->odf[k] = sample_hf_max(hf->odf, hf->count, hop_rate, t0, t1);
+
+        /* Onset-minus-background sub-band dB for kick-vs-snare downbeat discrimination */
+        double on_lo = tk - 0.025, on_hi = tk + 0.090;
+        double bg_lo = tk - 0.125, bg_hi = tk - 0.025;
+        float eL_on = sample_hf_mean(hf->sub_power,  hf->count, hop_rate, on_lo, on_hi);
+        float eB_on = sample_hf_mean(hf->bass_power, hf->count, hop_rate, on_lo, on_hi);
+        float eM_on = sample_hf_mean(hf->mid_power,  hf->count, hop_rate, on_lo, on_hi);
+        float eH_on = sample_hf_mean(hf->high_power, hf->count, hop_rate, on_lo, on_hi);
+        float eL_bg = sample_hf_mean(hf->sub_power,  hf->count, hop_rate, bg_lo, bg_hi);
+        float eB_bg = sample_hf_mean(hf->bass_power, hf->count, hop_rate, bg_lo, bg_hi);
+        float eM_bg = sample_hf_mean(hf->mid_power,  hf->count, hop_rate, bg_lo, bg_hi);
+        float eH_bg = sample_hf_mean(hf->high_power, hf->count, hop_rate, bg_lo, bg_hi);
+
+        float dL = eL_on - 0.70f * eL_bg; if (dL < 1e-10f) dL = 1e-10f;
+        float dB = eB_on - 0.70f * eB_bg; if (dB < 1e-10f) dB = 1e-10f;
+        float dM = eM_on - 0.70f * eM_bg; if (dM < 1e-10f) dM = 1e-10f;
+        float dH = eH_on - 0.70f * eH_bg; if (dH < 1e-10f) dH = 1e-10f;
+
+        out_bf->db_L[k] = 10.0f * log10f(dL);
+        out_bf->db_B[k] = 10.0f * log10f(dB);
+        out_bf->db_M[k] = 10.0f * log10f(dM);
+        out_bf->db_H[k] = 10.0f * log10f(dH);
+        out_bf->beat_power[k] = eL_on + eB_on + eM_on + eH_on;
 
         if (c_plan) {
             double mid_t = tk + 0.5 * spb;
@@ -1845,6 +1965,208 @@ static bool extract_beat_features(const float *samples, int num_frames, int samp
     free(c_win);
     free(bin_pc);
     return true;
+}
+
+static bool extract_beat_features(const float *samples, int num_frames, int samplerate,
+                                  const SRHopFeatures *hf,
+                                  double seg_start, double seg_end,
+                                  double bpm, double abs_offset,
+                                  SRBeatFeatures *out_bf) {
+    memset(out_bf, 0, sizeof(*out_bf));
+    double spb = 60.0 / bpm;
+    double first_beat = abs_offset;
+    while (first_beat < seg_start) first_beat += spb;
+    while (first_beat - spb >= seg_start) first_beat -= spb;
+
+    int num_beats = (int)((seg_end - first_beat) / spb);
+    if (num_beats < 8) return false;
+    if (num_beats > 2400) num_beats = 2400;
+
+    double *times = malloc((size_t)num_beats * sizeof(double));
+    if (!times) return false;
+    for (int k = 0; k < num_beats; k++) {
+        times[k] = first_beat + (double)k * spb;
+    }
+    bool ok = extract_beat_features_from_times(samples, num_frames, samplerate,
+                                               hf, times, num_beats, spb, false, out_bf);
+    free(times);
+    return ok;
+}
+
+/* Robust Beat-1 (downbeat) phase selector combining kick-vs-snare discrimination,
+ * multi-beat pre/post chroma change, section-entrance energy jumps, and clean track-start anchor. */
+static int refine_downbeat_phase(const SRBeatFeatures *bf, int k0, int k1,
+                                 int m, bool is_track_start) {
+    int n = k1 - k0;
+    if (m <= 1 || n < m + 2) return 0;
+
+    float *LM = malloc((size_t)n * sizeof(float));
+    float *ML = malloc((size_t)n * sizeof(float));
+    float *zL = malloc((size_t)n * sizeof(float));
+    float *zB = malloc((size_t)n * sizeof(float));
+    float *zM = malloc((size_t)n * sizeof(float));
+    float *zH = malloc((size_t)n * sizeof(float));
+    float *zLM = malloc((size_t)n * sizeof(float));
+    float *zML = malloc((size_t)n * sizeof(float));
+    float *scratch = malloc((size_t)n * sizeof(float));
+    float *A = calloc((size_t)n, sizeof(float));
+    float *DJ = calloc((size_t)n, sizeof(float));
+    float *dj_buf = malloc((size_t)n * sizeof(float));
+    if (!LM || !ML || !zL || !zB || !zM || !zH || !zLM || !zML ||
+        !scratch || !A || !DJ || !dj_buf) {
+        free(LM); free(ML); free(zL); free(zB); free(zM); free(zH);
+        free(zLM); free(zML); free(scratch); free(A); free(DJ); free(dj_buf);
+        return 0;
+    }
+
+    for (int i = 0; i < n; i++) {
+        int k = k0 + i;
+        LM[i] = bf->db_L[k] - bf->db_M[k];
+        ML[i] = bf->db_M[k] - bf->db_L[k];
+    }
+
+    robust_zscore(bf->db_L + k0, zL, n, scratch);
+    robust_zscore(bf->db_B + k0, zB, n, scratch);
+    robust_zscore(bf->db_M + k0, zM, n, scratch);
+    robust_zscore(bf->db_H + k0, zH, n, scratch);
+    robust_zscore(LM, zLM, n, scratch);
+    robust_zscore(ML, zML, n, scratch);
+
+    /* Prefix sums of beat power for fast O(1) section-entrance energy jumps */
+    double *pref_e = calloc((size_t)(n + 1), sizeof(double));
+    if (pref_e) {
+        for (int i = 0; i < n; i++) {
+            pref_e[i + 1] = pref_e[i] + (double)bf->beat_power[k0 + i];
+        }
+    }
+
+    int ws[3] = { 2, 4, m };
+    static const float ww[3] = { 0.25f, 0.35f, 0.40f };
+
+    for (int i = 0; i < n; i++) {
+        /* (a) Kick vs snare */
+        float Ki = sigmoid_f(1.4f * zL[i] + 0.5f * zB[i] + 0.8f * zLM[i]);
+        float Si = sigmoid_f(0.9f * zM[i] + 0.8f * zH[i] + 0.7f * zML[i]);
+        float Pi = Ki - 0.65f * Si;
+
+        /* (b) Multi-beat pre/post chroma harmonic change */
+        float Di = 0.0f;
+        float wsum = 0.0f;
+        for (int wi = 0; wi < 3; wi++) {
+            int w = ws[wi];
+            if (i < w || i + w > n) continue;
+            double pre[12] = {0}, post[12] = {0};
+            int c_pre = 0, c_post = 0;
+            for (int j = 1; j <= w; j++) {
+                const float *cp = bf->chroma[k0 + i - j];
+                double n2 = 0.0;
+                for (int pc = 0; pc < 12; pc++) n2 += (double)cp[pc] * (double)cp[pc];
+                if (n2 > 0.01) {
+                    for (int pc = 0; pc < 12; pc++) pre[pc] += (double)cp[pc];
+                    c_pre++;
+                }
+            }
+            for (int j = 0; j < w; j++) {
+                const float *cq = bf->chroma[k0 + i + j];
+                double n2 = 0.0;
+                for (int pc = 0; pc < 12; pc++) n2 += (double)cq[pc] * (double)cq[pc];
+                if (n2 > 0.01) {
+                    for (int pc = 0; pc < 12; pc++) post[pc] += (double)cq[pc];
+                    c_post++;
+                }
+            }
+            if (c_pre > 0 && c_post > 0) {
+                double dot = 0.0, np = 0.0, nq = 0.0;
+                for (int pc = 0; pc < 12; pc++) {
+                    dot += pre[pc] * post[pc];
+                    np += pre[pc] * pre[pc];
+                    nq += post[pc] * post[pc];
+                }
+                double denom = sqrt(np * nq);
+                if (denom > 1e-12) {
+                    float cos_s = (float)clampd(dot / denom, -1.0, 1.0);
+                    Di += ww[wi] * (1.0f - cos_s);
+                    wsum += ww[wi];
+                }
+            }
+        }
+        if (wsum > 1e-6f) Di /= wsum;
+
+        /* (c) Section entrance energy jump (multi-bar RMS jump) */
+        float Ji = 0.0f;
+        if (pref_e && i >= m && i + m <= n) {
+            double pre_e = (pref_e[i] - pref_e[i - m]) / (double)m;
+            double post_e = (pref_e[i + m] - pref_e[i]) / (double)m;
+            double db_j = 10.0 * log10((post_e + 1e-12) / (pre_e + 1e-12));
+            Ji = (float)clampd((db_j - 3.0) / 9.0, 0.0, 1.0);
+        }
+
+        A[i] = 0.35f * Pi + 0.35f * Di + 0.30f * Ji;
+        DJ[i] = Di * Ji;
+    }
+
+    free(pref_e);
+
+    /* (d) Clean track-start anchor (avoiding quiet fades & weak pickups) */
+    bool has_i0 = false;
+    int i0 = 0;
+    if (is_track_start) {
+        memcpy(scratch, bf->beat_power + k0, (size_t)n * sizeof(float));
+        qsort(scratch, (size_t)n, sizeof(float), compare_float_asc);
+        int p90_idx = (int)((double)(n - 1) * 0.90);
+        float p90 = scratch[p90_idx];
+        float thr = p90 * 0.004f; /* -24 dB below p90 */
+        int max_b = (int)ceil(2.0 / ((bf->spb > 0.05) ? bf->spb : 0.5));
+        if (max_b > n) max_b = n;
+        for (int i = 0; i < max_b; i++) {
+            float e = bf->beat_power[k0 + i];
+            if (e >= thr && (i + 1 >= n || e >= 0.45f * bf->beat_power[k0 + i + 1])) {
+                i0 = i;
+                has_i0 = true;
+                break;
+            }
+        }
+    }
+
+    /* Phase voting across r = 0..m-1 */
+    int best_r = 0;
+    double best_v = -1e18;
+    for (int r = 0; r < m; r++) {
+        double sum_a = 0.0;
+        int cnt = 0;
+        for (int i = r; i < n; i += m) {
+            sum_a += (double)A[i];
+            dj_buf[cnt++] = DJ[i];
+        }
+        if (cnt == 0) continue;
+        double mean_a = sum_a / (double)cnt;
+
+        qsort(dj_buf, (size_t)cnt, sizeof(float), compare_float_asc);
+        int top_k = (int)ceil((double)cnt * 0.20);
+        if (top_k < 1) top_k = 1;
+        if (top_k > 16) top_k = 16;
+        if (top_k > cnt) top_k = cnt;
+        double sum_dj = 0.0;
+        for (int t = cnt - top_k; t < cnt; t++) sum_dj += (double)dj_buf[t];
+        double top_dj = sum_dj / (double)top_k;
+
+        double start_bonus = 0.0;
+        if (has_i0) {
+            int dm = abs(r - (i0 % m));
+            if (dm > m - dm) dm = m - dm;
+            start_bonus = 0.14 * exp(-0.5 * (double)(dm * dm));
+        }
+
+        double v = mean_a + 0.45 * top_dj + start_bonus;
+        if (v > best_v) {
+            best_v = v;
+            best_r = r;
+        }
+    }
+
+    free(LM); free(ML); free(zL); free(zB); free(zM); free(zH);
+    free(zLM); free(zML); free(scratch); free(A); free(DJ); free(dj_buf);
+    return best_r;
 }
 
 static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int k1,
@@ -2066,14 +2388,12 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     }
 
     int chosen_m = cand_m[best_ci];
-    int chosen_phase = meter_phase[best_ci];
     int chosen_split = meter_split[best_ci];
 
     /* Parsimony: prefer 3/4 over two merged bars as 6/8 at moderate/slow non-triplet tempos */
     if (chosen_m == 6 && bpm < 140.0 && local_tr <= 1.25f &&
         meter_ac_m[0] >= meter_ac_m[3] * 0.92) {
         chosen_m = 3;
-        chosen_phase = meter_phase[0];
         chosen_split = 3;
         best_sc = meter_score[0];
         second_sc = -1e9;
@@ -2086,7 +2406,6 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     /* Parsimony: prefer 3/4 over 9/8 at slower tempos unless 9-beat lag clearly dominates */
     if (chosen_m == 9 && bpm < 155.0 && meter_ac_m[0] >= meter_ac_m[5] * 0.95) {
         chosen_m = 3;
-        chosen_phase = meter_phase[0];
         chosen_split = 3;
         best_sc = meter_score[0];
     }
@@ -2097,7 +2416,7 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
     res.is_compound = (chosen_m == 6 || chosen_m == 9);
     res.is_dotted_q_68 = false;
     res.split_first = chosen_split;
-    res.downbeat_phase = chosen_phase;
+    res.downbeat_phase = refine_downbeat_phase(bf, k0, k1, chosen_m, k0 == 0);
 
     /* Check for genuine triplet sub-beat energy relative to main beat ODF */
     double odf_sum = 0.0;
@@ -2111,14 +2430,7 @@ static SRMeterResult classify_meter_slice(const SRBeatFeatures *bf, int k0, int 
         res.is_compound = true;
         res.is_dotted_q_68 = true;
         res.split_first = 3;
-        double s0 = 0.0, s1 = 0.0;
-        int c0 = 0, c1 = 0;
-        for (int k = 0; k < n; k++) {
-            double sc = 0.45 * harm[k] + 0.35 * low[k] + 0.20 * odf[k];
-            if ((k & 1) == 0) { s0 += sc; c0++; }
-            else { s1 += sc; c1++; }
-        }
-        res.downbeat_phase = ((c1 > 0 ? s1 / c1 : 0.0) > (c0 > 0 ? s0 / c0 : 0.0)) ? 1 : 0;
+        res.downbeat_phase = refine_downbeat_phase(bf, k0, k1, 2, k0 == 0);
     }
 
     double margin = (second_sc > -1e8) ? (best_sc - second_sc) : 0.5;
@@ -2276,7 +2588,6 @@ static bool try_detect_subbeat_odd_meter(const float *samples, int num_frames, i
     }
 
     double best_p_score = -1e9;
-    int best_p = 0;
     int best_split = (m == 5) ? 3 : ((m == 7) ? 4 : 3);
 
     for (int p0 = 0; p0 < m; p0++) {
@@ -2363,7 +2674,6 @@ static bool try_detect_subbeat_odd_meter(const float *samples, int num_frames, i
 
         if (ps > best_p_score) {
             best_p_score = ps;
-            best_p = p0;
             best_split = split;
         }
     }
@@ -2373,7 +2683,7 @@ static bool try_detect_subbeat_odd_meter(const float *samples, int num_frames, i
     out_mr->is_compound = (m == 9);
     out_mr->is_dotted_q_68 = false;
     out_mr->split_first = best_split;
-    out_mr->downbeat_phase = best_p;
+    out_mr->downbeat_phase = refine_downbeat_phase(out_bf8, 0, n, m, run_t0 < 1.0);
     out_mr->confidence = (float)clampd(0.45 + (best_odd_sc - best_nonmult_even_sc) * 1.8, 0.45, 1.0);
     out_mr->score = best_odd_sc;
 
@@ -2723,15 +3033,6 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
                 continue;
             }
 
-            /* Compound 6/8 dotted-quarter segment */
-            double s0 = 0.0, s1 = 0.0;
-            int c0 = 0, c1 = 0;
-            for (int k = k0; k < k1; k++) {
-                double sc = 0.45 * (double)bf.harm[k] + 0.35 * (double)bf.low[k] + 0.20 * (double)bf.odf[k];
-                if (((k - k0) & 1) == 0) { s0 += sc; c0++; }
-                else { s1 += sc; c1++; }
-            }
-
             SRMeterResult mr;
             memset(&mr, 0, sizeof(mr));
             mr.sig_num = 6;
@@ -2739,7 +3040,7 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
             mr.is_compound = true;
             mr.is_dotted_q_68 = true;
             mr.split_first = 3;
-            mr.downbeat_phase = ((c1 > 0 ? s1 / c1 : 0.0) > (c0 > 0 ? s0 / c0 : 0.0)) ? 1 : 0;
+            mr.downbeat_phase = refine_downbeat_phase(&bf, k0, k1, 2, k0 == 0);
             mr.confidence = clampf_t(0.45f + (avg_tr - 1.24f) * 0.40f, 0.45f, 1.0f);
 
             SRTempoSegment seg;
