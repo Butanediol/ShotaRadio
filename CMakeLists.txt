@@ -5,6 +5,7 @@ option(SHOTARADIO_BUILD_CLI "Build command-line tool" ON)
 option(SHOTARADIO_BUILD_EXAMPLES "Build example programs" ON)
 option(SHOTARADIO_BUILD_SHARED "Build the shared library" ON)
 option(SHOTARADIO_STATIC_DEPS "Link dependencies from static archives" OFF)
+option(SHOTARADIO_USE_LIBCURL "Use libcurl for HTTPS lyrics fetching when available" ON)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -32,6 +33,7 @@ set(SHOTARADIO_SOURCES
     src/sr_audio.c
     src/sr_fft.c
     src/sr_tempo.c
+    src/sr_lyrics.c
     src/sr_render.c
     src/sr_muxer.c
     src/sr_playlist.c
@@ -47,8 +49,18 @@ target_include_directories(shotaradio_objects
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/deps)
 set(SHOTARADIO_SYSTEM_LIBS Threads::Threads)
-if(NOT WIN32)
+if(WIN32)
+    list(APPEND SHOTARADIO_SYSTEM_LIBS winhttp dwrite user32)
+    target_compile_definitions(shotaradio_objects PRIVATE SR_HAVE_WINHTTP=1)
+else()
     list(APPEND SHOTARADIO_SYSTEM_LIBS m)
+    if(SHOTARADIO_USE_LIBCURL AND NOT SHOTARADIO_STATIC_DEPS)
+        pkg_check_modules(LIBCURL IMPORTED_TARGET libcurl)
+        if(LIBCURL_FOUND)
+            target_link_libraries(shotaradio_objects PUBLIC PkgConfig::LIBCURL)
+            target_compile_definitions(shotaradio_objects PRIVATE SR_HAVE_LIBCURL=1)
+        endif()
+    endif()
 endif()
 
 if(SHOTARADIO_STATIC_DEPS)

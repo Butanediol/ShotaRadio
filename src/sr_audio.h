@@ -32,6 +32,7 @@ typedef struct SRAudioDecoder {
 
     /* Track metadata */
     SRTrackInfo track_info;
+    char *embedded_lyrics;       /* Optional embedded lyrics tag (LYRICS / USLT) */
 
     /* Decoding state */
     AVFrame *frame;
@@ -116,5 +117,13 @@ int64_t sr_audio_decoder_get_position(SRAudioDecoder *decoder);
  * @return Position in seconds, or negative on error
  */
 double sr_audio_decoder_get_position_sec(SRAudioDecoder *decoder);
+
+/**
+ * Get embedded lyrics text from the currently open file's metadata tags, if any.
+ *
+ * @param decoder Decoder instance
+ * @return Pointer to UTF-8 lyrics string (valid until file is closed), or NULL
+ */
+const char *sr_audio_decoder_get_embedded_lyrics(const SRAudioDecoder *decoder);
 
 #endif /* SR_AUDIO_H */

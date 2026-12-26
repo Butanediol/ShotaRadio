@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 /* For cover art decoding */
 #define STB_IMAGE_IMPLEMENTATION
@@ -58,6 +59,45 @@ static void extract_metadata(SRAudioDecoder *decoder) {
         decoder->track_info.duration_ms = decoder->fmt_ctx->duration / (AV_TIME_BASE / 1000);
     } else {
         decoder->track_info.duration_ms = 0;
+    }
+
+    /* Embedded lyrics (check container and audio stream metadata tags) */
+    free(decoder->embedded_lyrics);
+    decoder->embedded_lyrics = NULL;
+    AVDictionary *dicts[2] = {
+        metadata,
+        (decoder->stream_index >= 0 && decoder->stream_index < (int)decoder->fmt_ctx->nb_streams)
+            ? decoder->fmt_ctx->streams[decoder->stream_index]->metadata
+            : NULL
+    };
+    for (int d = 0; d < 2 && !decoder->embedded_lyrics; d++) {
+        if (!dicts[d]) continue;
+        AVDictionaryEntry *tag = NULL;
+        while ((tag = av_dict_get(dicts[d], "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
+            if (!tag->key || !tag->value || !*tag->value) continue;
+            bool is_lyrics_tag = false;
+            if (tolower((unsigned char)tag->key[0]) == 'l' &&
+                tolower((unsigned char)tag->key[1]) == 'y' &&
+                tolower((unsigned char)tag->key[2]) == 'r' &&
+                tolower((unsigned char)tag->key[3]) == 'i' &&
+                tolower((unsigned char)tag->key[4]) == 'c' &&
+                tolower((unsigned char)tag->key[5]) == 's') {
+                is_lyrics_tag = true;
+            } else if (tolower((unsigned char)tag->key[0]) == 'u' &&
+                       tolower((unsigned char)tag->key[1]) == 's' &&
+                       tolower((unsigned char)tag->key[2]) == 'l' &&
+                       tolower((unsigned char)tag->key[3]) == 't') {
+                is_lyrics_tag = true;
+            }
+            if (is_lyrics_tag) {
+                size_t len = strlen(tag->value);
+                decoder->embedded_lyrics = malloc(len + 1);
+                if (decoder->embedded_lyrics) {
+                    memcpy(decoder->embedded_lyrics, tag->value, len + 1);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -264,6 +304,8 @@ void sr_audio_decoder_close(SRAudioDecoder *decoder) {
     }
 
     clear_track_info(&decoder->track_info);
+    free(decoder->embedded_lyrics);
+    decoder->embedded_lyrics = NULL;
 
     decoder->stream_index = -1;
     decoder->sample_buffer_size = 0;
@@ -404,6 +446,11 @@ bool sr_audio_decoder_eof(SRAudioDecoder *decoder) {
 const SRTrackInfo *sr_audio_decoder_get_track_info(SRAudioDecoder *decoder) {
     if (!decoder) return NULL;
     return &decoder->track_info;
+}
+
+const char *sr_audio_decoder_get_embedded_lyrics(const SRAudioDecoder *decoder) {
+    if (!decoder) return NULL;
+    return decoder->embedded_lyrics;
 }
 
 int64_t sr_audio_decoder_get_position(SRAudioDecoder *decoder) {
