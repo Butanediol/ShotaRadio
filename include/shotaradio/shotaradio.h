@@ -150,12 +150,13 @@ typedef struct SRConfig {
     SRSpectrumMode spectrum_mode; /* Spectrum mapping model (default: SR_SPECTRUM_PSYCHOACOUSTIC) */
 
     /* Visual settings */
-    const char *font_path;        /* Path to TTF font file (required) */
-    SRLayout layout;              /* Visual layout configuration */
-    SRColors colors;              /* Color configuration */
+    const char *font_path;          /* Optional TTF/TTC/OTF font file. NULL discovers a system font */
+    const char *fallback_font_path; /* Optional font tried before automatic system fallback */
+    SRLayout layout;                /* Visual layout configuration */
+    SRColors colors;                /* Color configuration */
 
     /* Dynamic color extraction */
-    bool enable_dynamic_colors;   /* Extract colors from cover art (default: true) */
+    bool enable_dynamic_colors;     /* Extract colors from cover art (default: true) */
 
     /* Realtime mode */
     bool realtime;                /* Enable frame pacing for live streaming (default: false) */
@@ -189,7 +190,8 @@ typedef void (*SRErrorCallback)(void *user_data, SRError error, const char *mess
 
 /**
  * Get default configuration with sensible values.
- * The font_path will be NULL and must be set before creating the radio.
+ * font_path and fallback_font_path are NULL, which selects automatic system
+ * font discovery and automatic system fallback for missing glyphs.
  *
  * @return Default configuration structure
  */
@@ -250,8 +252,11 @@ SR_API bool sr_spectrum_mode_from_name(const char *name, SRSpectrumMode *out_mod
 /**
  * Create a new radio instance.
  *
- * @param config Configuration settings (font_path must be set)
+ * @param config Configuration settings (font_path and fallback_font_path may be NULL)
  * @return New radio instance, or NULL on error (check sr_get_last_error())
+ *
+ * A primary font load failure is fatal. A fallback font load failure logs a
+ * warning and continues. System fallback remains active even with overrides.
  */
 SR_API SRRadio *sr_radio_create(const SRConfig *config);
 

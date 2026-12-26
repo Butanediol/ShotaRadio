@@ -10,7 +10,8 @@
  *   -h, --height <n>      Video height (default: 1080)
  *   -r, --fps <n>         Frames per second (default: 30)
  *   -p, --pix-fmt <fmt>   Output video pixel format: yuv420p, nv12, rgba, yuv444p (default: yuv420p)
- *   -f, --font <path>     Path to TTF font file (required)
+ *   -f, --font <path>     Optional TTF/TTC/OTF font file (default: system font)
+ *       --fallback-font <path>  Optional fallback font for missing glyphs (default: system fallback)
  *   -s, --shuffle         Enable shuffle mode
  *   -l, --loop            Enable repeat/loop mode
  *   -b, --bars <n>        Number of spectrum bars (default: 64)
@@ -24,7 +25,7 @@
  * Output is raw video (default YUV420p) + PCM audio in NUT container to stdout.
  * Pipe to ffmpeg for encoding:
  *
- *   shotaradio-cli -f font.ttf ./music | ffmpeg -f nut -i - -c:v libx264 -c:a aac out.mp4
+ *   shotaradio-cli ./music | ffmpeg -f nut -i - -c:v libx264 -c:a aac out.mp4
  */
 
 #include <shotaradio/shotaradio.h>
@@ -38,13 +39,9 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
-#define access _access
 #define isatty _isatty
 #ifndef STDOUT_FILENO
 #define STDOUT_FILENO _fileno(stdout)
-#endif
-#ifndef R_OK
-#define R_OK 4
 #endif
 #else
 #include <unistd.h>
@@ -74,7 +71,9 @@ static void print_usage(const char *progname) {
         "  -r, --fps <n>         Frames per second (default: 30)\n"
         "  -p, --pix-fmt <fmt>   Output video pixel format (default: yuv420p)\n"
         "                        Supported: yuv420p, nv12, rgba, yuv444p\n"
-        "  -f, --font <path>     Path to TTF font file (required)\n"
+        "  -f, --font <path>     Optional TTF/TTC/OTF font file (default: system font)\n"
+        "      --fallback-font <path>  Optional fallback font for missing glyphs\n"
+        "                        (default: automatic system fallback)\n"
         "  -s, --shuffle         Enable shuffle mode\n"
         "  -l, --loop            Enable repeat/loop mode\n"
         "  -b, --bars <n>        Number of spectrum bars (default: 64)\n"
@@ -85,22 +84,28 @@ static void print_usage(const char *progname) {
         "      --no-realtime     Disable frame pacing (max speed for file output)\n"
         "      --version         Print version and exit\n"
         "\n"
+        "Fonts:\n"
+        "  Without -f/--font, a system font is discovered automatically. Missing\n"
+        "  glyphs fall back to system fonts (e.g. CJK and emoji) even when -f or\n"
+        "  --fallback-font is specified. A failed primary font is fatal. A failed\n"
+        "  fallback font only warns.\n"
+        "\n"
         "Examples:\n"
-        "  # Generate video file\n"
-        "  %s -f /usr/share/fonts/TTF/OpenSans-Regular.ttf ./music | \\\n"
+        "  # Generate video file using automatic system font discovery\n"
+        "  %s ./music | \\\n"
         "    ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4\n"
         "\n"
         "  # Offload RGBA->YUV420p conversion to FFmpeg\n"
-        "  %s -f font.ttf --pix-fmt rgba ./music | \\\n"
+        "  %s --pix-fmt rgba ./music | \\\n"
         "    ffmpeg -f nut -i - -c:v libx264 -pix_fmt yuv420p -c:a aac output.mp4\n"
         "\n"
-        "  # Stream to YouTube\n"
+        "  # Stream to YouTube with a specific font\n"
         "  %s -f font.ttf -s -l ./music | \\\n"
         "    ffmpeg -f nut -i - -c:v libx264 -preset fast -c:a aac \\\n"
         "    -f flv rtmp://a.rtmp.youtube.com/live2/YOUR_KEY\n"
         "\n"
         "  # Preview with mpv\n"
-        "  %s -f font.ttf ./music | mpv -\n"
+        "  %s ./music | mpv -\n"
         "\n",
         progname, progname, progname, progname, progname
     );
@@ -133,7 +138,12 @@ int main(int argc, char *argv[]) {
     }
 #endif
 
-    enum { OPT_HELP = 1000, OPT_SPECTRUM_MODE };
+    enum {
+        OPT_HELP = 1000,
+        OPT_SPECTRUM_MODE,
+        OPT_FALLBACK_FONT,
+        OPT_NO_LYRICS
+    };
 
     /* Parse options */
     int width = 1920;
@@ -141,6 +151,7 @@ int main(int argc, char *argv[]) {
     int fps = 30;
     SRPixelFormat pixel_format = SR_PIX_FMT_YUV420P;
     const char *font_path = NULL;
+    const char *fallback_font_path = NULL;
     bool shuffle = false;
     bool loop = false;
     int bars = 64;
@@ -155,6 +166,7 @@ int main(int argc, char *argv[]) {
         {"fps",     required_argument, NULL, 'r'},
         {"pix-fmt", required_argument, NULL, 'p'},
         {"font",    required_argument, NULL, 'f'},
+        {"fallback-font", required_argument, NULL, OPT_FALLBACK_FONT},
         {"shuffle", no_argument,       NULL, 's'},
         {"loop",    no_argument,       NULL, 'l'},
         {"bars",    required_argument, NULL, 'b'},
@@ -187,6 +199,9 @@ int main(int argc, char *argv[]) {
                 break;
             case 'f':
                 font_path = optarg;
+                break;
+            case OPT_FALLBACK_FONT:
+                fallback_font_path = optarg;
                 break;
             case 's':
                 shuffle = true;
@@ -233,35 +248,6 @@ int main(int argc, char *argv[]) {
     }
     const char *music_dir = argv[optind];
 
-    /* Check for font path */
-    if (!font_path) {
-        /* Try common font locations */
-        static const char *common_fonts[] = {
-            "/usr/share/fonts/TTF/OpenSans-Regular.ttf",
-            "/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            NULL
-        };
-
-        for (const char **f = common_fonts; *f; f++) {
-            if (access(*f, R_OK) == 0) {
-                font_path = *f;
-                if (verbose) {
-                    fprintf(stderr, "[shotaradio] Using font: %s\n", font_path);
-                }
-                break;
-            }
-        }
-
-        if (!font_path) {
-            fprintf(stderr, "Error: No font specified and no common fonts found.\n");
-            fprintf(stderr, "Please specify a font with -f/--font option.\n");
-            return 1;
-        }
-    }
-
     /* Validate dimensions */
     if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
         fprintf(stderr, "Error: Invalid video dimensions (must be positive even numbers)\n");
@@ -276,7 +262,7 @@ int main(int argc, char *argv[]) {
     /* Check if stdout is a terminal */
     if (isatty(STDOUT_FILENO)) {
         fprintf(stderr, "Error: Output is a terminal. Pipe to ffmpeg or redirect to a file.\n");
-        fprintf(stderr, "Example: %s -f font.ttf ./music | ffmpeg -f nut -i - output.mp4\n", argv[0]);
+        fprintf(stderr, "Example: %s ./music | ffmpeg -f nut -i - output.mp4\n", argv[0]);
         return 1;
     }
 
@@ -289,11 +275,20 @@ int main(int argc, char *argv[]) {
     config.video_fps = fps;
     config.pixel_format = pixel_format;
     config.font_path = font_path;
+    config.fallback_font_path = fallback_font_path;
     config.spectrum_bars = bars;
     config.spectrum_mode = spectrum_mode;
     config.layout = sr_layout_default(width, height);
     config.enable_dynamic_colors = dynamic_colors;
     config.realtime = realtime;
+
+    if (verbose) {
+        fprintf(stderr, "[shotaradio] Primary font: %s\n",
+                font_path ? font_path : "(system default)");
+        if (fallback_font_path) {
+            fprintf(stderr, "[shotaradio] Fallback font: %s\n", fallback_font_path);
+        }
+    }
 
     /* Create radio */
     SRRadio *radio = sr_radio_create(&config);

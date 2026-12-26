@@ -22,24 +22,33 @@ static void on_track_change(void *user_data, const SRTrackInfo *info) {
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <font.ttf> <music-dir>\n", argv[0]);
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "Usage: %s [font.ttf] <music-dir>\n", argv[0]);
+        fprintf(stderr, "If font.ttf is omitted, a system font is discovered automatically.\n");
         fprintf(stderr, "Output: NUT stream to stdout\n");
-        fprintf(stderr, "\nExample:\n");
-        fprintf(stderr, "  %s /usr/share/fonts/TTF/OpenSans-Regular.ttf ./music | \\\n", argv[0]);
+        fprintf(stderr, "\nExamples:\n");
+        fprintf(stderr, "  %s ./music | \\\n", argv[0]);
+        fprintf(stderr, "    ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4\n");
+        fprintf(stderr, "  %s /path/to/font.ttf ./music | \\\n", argv[0]);
         fprintf(stderr, "    ffmpeg -f nut -i - -c:v libx264 -c:a aac output.mp4\n");
         return 1;
     }
 
-    const char *font_path = argv[1];
-    const char *music_dir = argv[2];
+    const char *font_path = NULL;
+    const char *music_dir = NULL;
+    if (argc == 3) {
+        font_path = argv[1];
+        music_dir = argv[2];
+    } else {
+        music_dir = argv[1];
+    }
 
     /* Create configuration */
     SRConfig config = sr_config_default();
     config.video_width = 1280;
     config.video_height = 720;
     config.video_fps = 30;
-    config.font_path = font_path;
+    config.font_path = font_path;  /* NULL uses automatic system font discovery */
 
     /* Adjust layout for 720p */
     config.layout = sr_layout_default(1280, 720);

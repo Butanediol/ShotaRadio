@@ -4,6 +4,7 @@
  */
 
 #include "sr_render.h"
+#include "sr_font.h"
 #include "sr_utils.h"
 #include "sr_color.h"
 
@@ -17,9 +18,6 @@
 
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
-
-#define STB_TRUETYPE_IMPLEMENTATION
-#include "stb_truetype.h"
 
 #define AMBIENT_W 160
 #define AMBIENT_H 90
@@ -588,60 +586,53 @@ static int utf8_decode(const char **p) {
     return 0xFFFD;
 }
 
-static int utf8_peek(const char *p) {
-    return utf8_decode(&p);
-}
-
-static float measure_text_width(stbtt_fontinfo *font, float scale, const char *text) {
-    if (!font || !text || !*text) return 0.0f;
-
-    float total = 0.0f;
-    for (const char *p = text; *p; ) {
-        int c = utf8_decode(&p);
-        int advance, lsb;
-        stbtt_GetCodepointHMetrics(font, c, &advance, &lsb);
-        total += (float)advance * scale;
-        if (*p) {
-            int next_c = utf8_peek(p);
-            total += (float)stbtt_GetCodepointKernAdvance(font, c, next_c) * scale;
-        }
+static void measure_span(SRFonts *font, float px, SRTextPen *pen,
+                         const char *text, const char *end) {
+    while ((!end || text < end) && *text) {
+        sr_font_step(font, px, utf8_decode(&text), pen, NULL, 0, 0, 0, NULL);
     }
-    return total;
 }
 
-static void truncate_line_with_ellipsis(stbtt_fontinfo *font, float scale,
+static float measure_text_width(SRFonts *font, float px, const char *text) {
+    SRTextPen pen = {0};
+    measure_span(font, px, &pen, text, NULL);
+    return pen.x;
+}
+
+static inline bool is_cjk_codepoint(int cp) {
+    return (cp >= 0x2E80 && cp <= 0x9FFF) ||
+           (cp >= 0x3040 && cp <= 0x30FF) ||
+           (cp >= 0xAC00 && cp <= 0xD7AF) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0xFF00 && cp <= 0xFFEF);
+}
+
+static void truncate_line_with_ellipsis(SRFonts *font, float px,
                                         const char *src, char *out, size_t out_size,
                                         float max_width) {
     if (!out || out_size == 0) return;
     out[0] = '\0';
     if (!src || !*src || max_width <= 0.0f) return;
 
-    if (measure_text_width(font, scale, src) <= max_width) {
+    if (measure_text_width(font, px, src) <= max_width) {
         sr_strlcpy(out, src, out_size);
         return;
     }
 
-    const char *ellipsis = (stbtt_FindGlyphIndex(font, 0x2026) != 0) ? "\xE2\x80\xA6" : "...";
+    const char *ellipsis = sr_fonts_has(font, 0x2026) ? "\xE2\x80\xA6" : "...";
     size_t ell_len = strlen(ellipsis);
-    if (out_size <= ell_len + 1) return;
+    if (out_size <= ell_len || measure_text_width(font, px, ellipsis) > max_width) return;
 
     size_t best_len = 0;
-    const char *p = src;
-    while (*p) {
-        const char *prev = p;
-        utf8_decode(&p);
+    SRTextPen pen = {0};
+    for (const char *p = src; *p; ) {
+        sr_font_step(font, px, utf8_decode(&p), &pen, NULL, 0, 0, 0, NULL);
         size_t len = (size_t)(p - src);
-        if (len + ell_len >= out_size) {
-            p = prev;
-            break;
-        }
-        memcpy(out, src, len);
-        memcpy(out + len, ellipsis, ell_len + 1);
-        if (measure_text_width(font, scale, out) <= max_width) {
-            best_len = len;
-        } else {
-            break;
-        }
+        if (len + ell_len >= out_size) break;
+        SRTextPen candidate = pen;
+        measure_span(font, px, &candidate, ellipsis, NULL);
+        if (candidate.x > max_width) break;
+        best_len = len;
     }
 
     /* Trim trailing spaces before ellipsis */
@@ -653,7 +644,7 @@ static void truncate_line_with_ellipsis(stbtt_fontinfo *font, float scale,
     memcpy(out + best_len, ellipsis, ell_len + 1);
 }
 
-static int wrap_title_two_lines(stbtt_fontinfo *font, float scale,
+static int wrap_title_two_lines(SRFonts *font, float px,
                                 const char *text, float max_width,
                                 char *line1, size_t line1_size,
                                 char *line2, size_t line2_size) {
@@ -661,27 +652,21 @@ static int wrap_title_two_lines(stbtt_fontinfo *font, float scale,
     line2[0] = '\0';
     if (!text || !*text) return 0;
 
-    if (measure_text_width(font, scale, text) <= max_width) {
+    if (measure_text_width(font, px, text) <= max_width) {
         sr_strlcpy(line1, text, line1_size);
         return 1;
     }
 
     const char *last_space = NULL;
     const char *last_fit = text;
-    char probe[512];
-
+    SRTextPen pen = {0};
     const char *p = text;
     while (*p) {
         const char *cur_start = p;
         int c = utf8_decode(&p);
-        size_t len = (size_t)(p - text);
-        if (len >= sizeof(probe) || len >= line1_size) {
-            break;
-        }
-        memcpy(probe, text, len);
-        probe[len] = '\0';
-
-        if (measure_text_width(font, scale, probe) <= max_width) {
+        if ((size_t)(p - text) >= line1_size) break;
+        sr_font_step(font, px, c, &pen, NULL, 0, 0, 0, NULL);
+        if (pen.x <= max_width) {
             last_fit = p;
             if (c == ' ' || c == '-' || c == '/' || c == '_') {
                 last_space = (c == ' ') ? cur_start : p;
@@ -710,79 +695,41 @@ static int wrap_title_two_lines(stbtt_fontinfo *font, float scale,
     while (*rest == ' ') rest++;
     if (!*rest) return 1;
 
-    truncate_line_with_ellipsis(font, scale, rest, line2, line2_size, max_width);
+    truncate_line_with_ellipsis(font, px, rest, line2, line2_size, max_width);
     return line2[0] ? 2 : 1;
 }
 
-static uint8_t *render_text(stbtt_fontinfo *font, float scale,
-                            const char *text,
-                            int *out_width, int *out_height) {
-    *out_width = 0;
-    *out_height = 0;
-    if (!font || !text || !*text) return NULL;
+static uint8_t *render_text(SRFonts *font, float px, const char *text,
+                            int *out_width, int *out_height,
+                            int *out_ink_w, int *out_advance_w) {
+    *out_width = *out_height = 0;
+    if (out_ink_w) *out_ink_w = 0;
+    if (out_advance_w) *out_advance_w = 0;
+    if (!text || !*text) return NULL;
 
-    int ascent, descent, line_gap;
-    stbtt_GetFontVMetrics(font, &ascent, &descent, &line_gap);
-
-    float scaled_ascent = (float)ascent * scale;
-    float scaled_descent = (float)descent * scale;
     const int margin = 4;
-    int text_height = (int)(scaled_ascent - scaled_descent + 0.5f) + margin * 2;
-    float total_width = measure_text_width(font, scale, text);
-    int text_width = (int)ceilf(total_width) + margin * 2;
-
-    if (text_width <= margin * 2 || text_height <= margin * 2) return NULL;
-
-    uint8_t *bitmap = calloc((size_t)text_width * (size_t)text_height, 1);
+    int ascent;
+    int text_height = sr_font_line_height(font, px, &ascent) + margin * 2;
+    int advance = (int)ceilf(measure_text_width(font, px, text));
+    if (advance <= 0) return NULL;
+    if (out_advance_w) *out_advance_w = advance;
+    int text_width = advance + margin * 2;
+    uint8_t *bitmap = calloc((size_t)text_width, text_height);
     if (!bitmap) return NULL;
 
-    float x = (float)margin;
-    for (const char *p = text; *p; ) {
-        int c = utf8_decode(&p);
-        int ix = (int)floorf(x);
-        float x_shift = x - (float)ix;
-
-        int x0, y0, x1, y1;
-        stbtt_GetCodepointBitmapBoxSubpixel(font, c, scale, scale, x_shift, 0.0f,
-                                            &x0, &y0, &x1, &y1);
-        int glyph_w = x1 - x0;
-        int glyph_h = y1 - y0;
-
-        if (glyph_w > 0 && glyph_h > 0) {
-            uint8_t *glyph = malloc((size_t)glyph_w * (size_t)glyph_h);
-            if (glyph) {
-                stbtt_MakeCodepointBitmapSubpixel(font, glyph, glyph_w, glyph_h,
-                                                  glyph_w, scale, scale, x_shift, 0.0f, c);
-                int glyph_x = ix + x0;
-                int glyph_y = margin + (int)floorf(scaled_ascent + 0.5f) + y0;
-
-                for (int gy = 0; gy < glyph_h; gy++) {
-                    int by = glyph_y + gy;
-                    if (by < 0 || by >= text_height) continue;
-                    for (int gx = 0; gx < glyph_w; gx++) {
-                        int bx = glyph_x + gx;
-                        if (bx < 0 || bx >= text_width) continue;
-                        uint8_t alpha = glyph[gy * glyph_w + gx];
-                        uint8_t *dst = &bitmap[by * text_width + bx];
-                        if (alpha > *dst) *dst = alpha;
-                    }
-                }
-                free(glyph);
-            }
-        }
-
-        int advance, lsb;
-        stbtt_GetCodepointHMetrics(font, c, &advance, &lsb);
-        x += (float)advance * scale;
-        if (*p) {
-            int next_c = utf8_peek(p);
-            x += (float)stbtt_GetCodepointKernAdvance(font, c, next_c) * scale;
-        }
+    SRTextPen pen = {.x = margin};
+    int max_ink_x = margin;
+    while (*text) {
+        sr_font_step(font, px, utf8_decode(&text), &pen, bitmap, text_width,
+                     text_height, ascent + margin, &max_ink_x);
     }
-
     sharpen_glyph_bitmap(bitmap, text_width, text_height, 0.30f);
     *out_width = text_width;
     *out_height = text_height;
+    if (out_ink_w) {
+        int ink = max_ink_x - margin;
+        *out_ink_w = ink > 0 ? ink : 0;
+    }
     return bitmap;
 }
 
@@ -816,44 +763,17 @@ static void draw_text_crisp(SRFrameBuffer *fb, int x, int y,
 
 /* ===== Tabular Time Glyph Atlas ===== */
 
-static void build_time_atlas(SRRenderer *renderer) {
-    stbtt_fontinfo *font = renderer->font_info;
-    float scale = renderer->font_scale_time;
-
-    int ascent, descent, line_gap;
-    stbtt_GetFontVMetrics(font, &ascent, &descent, &line_gap);
-    renderer->time_ascent = (int)ceilf((float)ascent * scale);
-
-    int max_digit_adv = 0;
+static void build_time_atlas(SRRenderer *renderer, float px) {
+    sr_font_line_height(renderer->fonts, px, &renderer->time_ascent);
     for (int i = 0; i < 11; i++) {
-        int ch = (i < 10) ? ('0' + i) : ':';
-        int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(font, ch, &adv, &lsb);
-        int scaled_adv = (int)ceilf((float)adv * scale);
-        if (i < 10) {
-            if (scaled_adv > max_digit_adv) max_digit_adv = scaled_adv;
-        } else {
-            renderer->time_colon_advance = scaled_adv;
-        }
-
-        int x0, y0, x1, y1;
-        stbtt_GetCodepointBitmapBox(font, ch, scale, scale, &x0, &y0, &x1, &y1);
-        int gw = x1 - x0;
-        int gh = y1 - y0;
-        renderer->time_glyph_w[i] = gw;
-        renderer->time_glyph_h[i] = gh;
-        renderer->time_glyph_xoff[i] = x0;
-        renderer->time_glyph_yoff[i] = y0;
-
-        if (gw > 0 && gh > 0) {
-            renderer->time_glyphs[i] = calloc((size_t)gw * (size_t)gh, 1);
-            if (renderer->time_glyphs[i]) {
-                stbtt_MakeCodepointBitmap(font, renderer->time_glyphs[i], gw, gh,
-                                          gw, scale, scale, ch);
-            }
-        }
+        int ch = i < 10 ? '0' + i : ':';
+        int adv;
+        renderer->time_glyphs[i] = sr_font_atlas_glyph(renderer->fonts, px, ch, &adv,
+            &renderer->time_glyph_w[i], &renderer->time_glyph_h[i],
+            &renderer->time_glyph_xoff[i], &renderer->time_glyph_yoff[i]);
+        if (i == 10) renderer->time_colon_advance = adv;
+        else if (adv > renderer->time_digit_advance) renderer->time_digit_advance = adv;
     }
-    renderer->time_digit_advance = max_digit_adv;
 }
 
 static void format_time_str(int64_t ms, char *buf, size_t buf_size) {
@@ -966,43 +886,17 @@ static inline int hud_char_index(char ch) {
     return (int)uc - 32;
 }
 
-static void build_hud_atlas(SRRenderer *renderer) {
-    stbtt_fontinfo *font = renderer->font_info;
-    float scale = renderer->font_scale_hud;
-
-    int ascent, descent, line_gap;
-    stbtt_GetFontVMetrics(font, &ascent, &descent, &line_gap);
-    renderer->hud_ascent = (int)ceilf((float)ascent * scale);
-
-    int max_digit_adv = 0;
+static void build_hud_atlas(SRRenderer *renderer, float px) {
+    sr_font_line_height(renderer->fonts, px, &renderer->hud_ascent);
     for (int i = 0; i < SR_HUD_GLYPH_COUNT; i++) {
         int ch = 32 + i;
-        int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(font, ch, &adv, &lsb);
-        int scaled_adv = (int)ceilf((float)adv * scale);
-        renderer->hud_glyph_adv[i] = scaled_adv;
-        if (ch >= '0' && ch <= '9' && scaled_adv > max_digit_adv) {
-            max_digit_adv = scaled_adv;
-        }
-
-        int x0, y0, x1, y1;
-        stbtt_GetCodepointBitmapBox(font, ch, scale, scale, &x0, &y0, &x1, &y1);
-        int gw = x1 - x0;
-        int gh = y1 - y0;
-        renderer->hud_glyph_w[i] = gw;
-        renderer->hud_glyph_h[i] = gh;
-        renderer->hud_glyph_xoff[i] = x0;
-        renderer->hud_glyph_yoff[i] = y0;
-
-        if (gw > 0 && gh > 0) {
-            renderer->hud_glyphs[i] = calloc((size_t)gw * (size_t)gh, 1);
-            if (renderer->hud_glyphs[i]) {
-                stbtt_MakeCodepointBitmap(font, renderer->hud_glyphs[i], gw, gh,
-                                          gw, scale, scale, ch);
-            }
-        }
+        int adv;
+        renderer->hud_glyphs[i] = sr_font_atlas_glyph(renderer->fonts, px, ch, &adv,
+            &renderer->hud_glyph_w[i], &renderer->hud_glyph_h[i],
+            &renderer->hud_glyph_xoff[i], &renderer->hud_glyph_yoff[i]);
+        renderer->hud_glyph_adv[i] = adv;
+        if (ch >= '0' && ch <= '9' && adv > renderer->hud_digit_adv) renderer->hud_digit_adv = adv;
     }
-    renderer->hud_digit_adv = max_digit_adv;
 }
 
 static int measure_hud_str(const SRRenderer *renderer, const char *str) {
@@ -1201,35 +1095,38 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     }
 
     /* Prepare wrapped title bitmaps (1-2 lines) */
-    stbtt_fontinfo *font = renderer->font_info;
-    float title_scale = renderer->font_scale_title;
+    SRFonts *font = renderer->fonts;
+    float title_px = renderer->layout.title_font_size;
+    float artist_px = renderer->layout.artist_font_size;
+    float album_px = renderer->layout.artist_font_size * 0.78f;
     char title_l1[256] = {0};
     char title_l2[256] = {0};
     int num_title_lines = 0;
 
     if (renderer->track_title[0]) {
-        if (measure_text_width(font, title_scale, renderer->track_title) > (float)meta_w) {
-            title_scale *= 0.86f;
+        if (measure_text_width(font, title_px, renderer->track_title) > (float)meta_w) {
+            title_px *= 0.86f;
         }
-        num_title_lines = wrap_title_two_lines(font, title_scale, renderer->track_title,
+        num_title_lines = wrap_title_two_lines(font, title_px, renderer->track_title,
                                                (float)meta_w,
                                                title_l1, sizeof(title_l1),
                                                title_l2, sizeof(title_l2));
     }
 
     int tl1_w = 0, tl1_h = 0, tl2_w = 0, tl2_h = 0;
-    uint8_t *tl1_bmp = (num_title_lines >= 1) ? render_text(font, title_scale, title_l1, &tl1_w, &tl1_h) : NULL;
-    uint8_t *tl2_bmp = (num_title_lines >= 2) ? render_text(font, title_scale, title_l2, &tl2_w, &tl2_h) : NULL;
+    uint8_t *tl1_bmp = (num_title_lines >= 1) ? render_text(font, title_px, title_l1, &tl1_w, &tl1_h, NULL, NULL) : NULL;
+    uint8_t *tl2_bmp = (num_title_lines >= 2) ? render_text(font, title_px, title_l2, &tl2_w, &tl2_h, NULL, NULL) : NULL;
 
     /* Prepare artist (1 line, truncated) */
     char artist_line[256] = {0};
     int art_w = 0, art_h = 0;
     uint8_t *art_bmp = NULL;
     if (renderer->track_artist[0]) {
-        truncate_line_with_ellipsis(font, renderer->font_scale_artist,
+        truncate_line_with_ellipsis(font, artist_px,
                                     renderer->track_artist, artist_line, sizeof(artist_line),
                                     (float)meta_w);
-        art_bmp = render_text(font, renderer->font_scale_artist, artist_line, &art_w, &art_h);
+        art_bmp = render_text(font, artist_px,
+                                 artist_line, &art_w, &art_h, NULL, NULL);
     }
 
     /* Prepare optional album (only if non-empty and different from title) */
@@ -1237,10 +1134,11 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
     int alb_w = 0, alb_h = 0;
     uint8_t *alb_bmp = NULL;
     if (renderer->track_album[0] && strcmp(renderer->track_album, renderer->track_title) != 0) {
-        truncate_line_with_ellipsis(font, renderer->font_scale_album,
+        truncate_line_with_ellipsis(font, album_px,
                                     renderer->track_album, album_line, sizeof(album_line),
                                     (float)meta_w);
-        alb_bmp = render_text(font, renderer->font_scale_album, album_line, &alb_w, &alb_h);
+        alb_bmp = render_text(font, album_px,
+                                 album_line, &alb_w, &alb_h, NULL, NULL);
     }
 
     /* Vertical stack sizing */
@@ -1559,6 +1457,7 @@ SRRenderer *sr_renderer_create(int width, int height,
                                const SRLayout *layout,
                                const SRColors *colors,
                                const char *font_path,
+                               const char *fallback_font_path,
                                bool enable_dynamic_colors) {
     SRRenderer *renderer = calloc(1, sizeof(SRRenderer));
     if (!renderer) {
@@ -1601,73 +1500,13 @@ SRRenderer *sr_renderer_create(int width, int height,
     renderer->video_fps = 30;
     renderer->cache_valid = false;
 
-    /* Load font */
-    FILE *f = fopen(font_path, "rb");
-    if (!f) {
-        sr_set_error("Cannot open font file: %s", font_path);
+    renderer->fonts = sr_fonts_create(font_path, fallback_font_path);
+    if (!renderer->fonts) {
         sr_renderer_destroy(renderer);
         return NULL;
     }
-
-    fseek(f, 0, SEEK_END);
-    long font_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (font_size <= 0) {
-        fclose(f);
-        sr_set_error("Invalid font file: %s", font_path);
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
-    renderer->font_data = malloc((size_t)font_size);
-    if (!renderer->font_data) {
-        fclose(f);
-        sr_set_error("Failed to allocate font data");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
-    if (fread(renderer->font_data, 1, (size_t)font_size, f) != (size_t)font_size) {
-        fclose(f);
-        sr_set_error("Failed to read font file");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-    fclose(f);
-
-    /* Initialize stbtt */
-    renderer->font_info = malloc(sizeof(stbtt_fontinfo));
-    if (!renderer->font_info) {
-        sr_set_error("Failed to allocate font info");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
-    if (!stbtt_InitFont(renderer->font_info, renderer->font_data, 0)) {
-        sr_set_error("Failed to initialize font");
-        sr_renderer_destroy(renderer);
-        return NULL;
-    }
-
-    /* Calculate font scales using em-to-pixels so fonts with generous ascenders/descenders (e.g. NewYork.ttf) stay crisp and readable */
-    renderer->font_scale_title = stbtt_ScaleForMappingEmToPixels(
-        renderer->font_info, layout->title_font_size);
-    renderer->font_scale_artist = stbtt_ScaleForMappingEmToPixels(
-        renderer->font_info, layout->artist_font_size);
-    renderer->font_scale_album = stbtt_ScaleForMappingEmToPixels(
-        renderer->font_info, layout->artist_font_size * 0.78f);
-    float time_px = (float)height * 0.021f;
-    if (time_px < 16.0f) time_px = 16.0f;
-    renderer->font_scale_time = stbtt_ScaleForMappingEmToPixels(renderer->font_info, time_px);
-
-    float hud_px = (float)height * 0.0185f;
-    if (hud_px < 15.0f) hud_px = 15.0f;
-    renderer->font_scale_hud = stbtt_ScaleForMappingEmToPixels(renderer->font_info, hud_px);
-
-    /* Build tabular digit & HUD glyph atlases once */
-    build_time_atlas(renderer);
-    build_hud_atlas(renderer);
+    build_time_atlas(renderer, fmaxf(16.0f, height * 0.021f));
+    build_hud_atlas(renderer, fmaxf(15.0f, height * 0.0185f));
 
     renderer->tempo_last_seg_idx = -1;
     renderer->tempo_last_active = -1;
@@ -1686,8 +1525,7 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     free(renderer->frame.data);
     free(renderer->base_rgba);
     free(renderer->overlay_rgba);
-    free(renderer->font_data);
-    free(renderer->font_info);
+    sr_fonts_destroy(renderer->fonts);
     free(renderer->cover_resized);
     free(renderer->ambient_small);
 

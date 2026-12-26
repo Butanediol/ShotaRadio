@@ -50,14 +50,7 @@ typedef struct SRRenderer {
     SRColors default_colors;      /* Fallback when no cover or disabled */
     int video_fps;
 
-    /* Font data */
-    uint8_t *font_data;
-    void *font_info;      /* stbtt_fontinfo* */
-    float font_scale_title;
-    float font_scale_artist;
-    float font_scale_album;
-    float font_scale_time;
-    float font_scale_hud;
+    struct SRFonts *fonts;
 
     /* Pre-rendered tabular time glyph atlas ('0'-'9', ':') */
     uint8_t *time_glyphs[11];
@@ -181,7 +174,8 @@ typedef struct SRRenderer {
  * @param height Video height
  * @param layout Layout configuration
  * @param colors Color configuration
- * @param font_path Path to TTF font file
+ * @param font_path Optional primary font file (defaults to system UI font)
+ * @param fallback_font_path Optional fallback file before system alternatives
  * @param enable_dynamic_colors Enable dynamic color extraction from cover art
  * @return New renderer, or NULL on error
  */
@@ -189,6 +183,7 @@ SRRenderer *sr_renderer_create(int width, int height,
                                const SRLayout *layout,
                                const SRColors *colors,
                                const char *font_path,
+                               const char *fallback_font_path,
                                bool enable_dynamic_colors);
 
 /**

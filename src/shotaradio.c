@@ -123,7 +123,8 @@ SRConfig sr_config_default(void) {
     config.spectrum_smoothing = 0.7f;
     config.spectrum_mode = SR_SPECTRUM_PSYCHOACOUSTIC;
 
-    config.font_path = NULL;  /* Must be set by user */
+    config.font_path = NULL;
+    config.fallback_font_path = NULL;
 
     config.layout = sr_layout_default(1920, 1080);
     config.colors = sr_colors_default();
@@ -212,11 +213,6 @@ SRRadio *sr_radio_create(const SRConfig *config) {
         return NULL;
     }
 
-    if (!config->font_path) {
-        sr_set_error("font_path must be set in config");
-        return NULL;
-    }
-
     SRRadio *radio = calloc(1, sizeof(SRRadio));
     if (!radio) {
         sr_set_error("Failed to allocate radio");
@@ -225,9 +221,9 @@ SRRadio *sr_radio_create(const SRConfig *config) {
 
     /* Copy config */
     radio->config = *config;
-    if (config->font_path) {
-        radio->config.font_path = strdup(config->font_path);
-    }
+    /* Font paths are consumed only during renderer creation. */
+    radio->config.font_path = NULL;
+    radio->config.fallback_font_path = NULL;
 
     /* Create audio decoder */
     radio->audio = sr_audio_decoder_create(
@@ -257,7 +253,7 @@ SRRadio *sr_radio_create(const SRConfig *config) {
     radio->renderer = sr_renderer_create(
         config->video_width, config->video_height,
         &config->layout, &config->colors,
-        config->font_path,
+        config->font_path, config->fallback_font_path,
         config->enable_dynamic_colors
     );
     if (!radio->renderer) {
@@ -310,7 +306,6 @@ void sr_radio_destroy(SRRadio *radio) {
     sr_playlist_destroy(radio->playlist);
 
     free(radio->audio_buffer);
-    free((void *)radio->config.font_path);
 
     /* Note: cover_data is owned by the audio decoder and was already freed
      * by sr_audio_decoder_destroy() above. Don't free it here. */

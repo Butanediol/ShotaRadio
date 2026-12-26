@@ -8,7 +8,12 @@ RUN apk add --no-cache \
     cmake \
     pkgconfig \
     ffmpeg-dev \
-    fftw-dev
+    fftw-dev \
+    curl-dev \
+    freetype-dev \
+    fontconfig-dev \
+    bzip2-dev \
+    expat-dev
 
 # Set working directory
 WORKDIR /build
@@ -30,14 +35,18 @@ FROM alpine:3.19
 RUN apk add --no-cache \
     ffmpeg-libs \
     fftw \
+    libcurl \
     libgcc \
-    libstdc++
+    libstdc++ \
+    font-dejavu \
+    font-noto-cjk \
+    font-noto-emoji
 
 # Copy binary from builder (statically linked with libshotaradio)
 COPY --from=builder /build/build/shotaradio-cli /usr/local/bin/shotaradio-cli
 
-# Create directory for music and fonts
-RUN mkdir -p /music /fonts
+# Create directory for music
+RUN mkdir -p /music
 
 # Set working directory
 WORKDIR /music

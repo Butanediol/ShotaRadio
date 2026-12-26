@@ -26,6 +26,11 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavcodec libavformat libavutil libswresample libswscale)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
 pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
+set(FONT_MODULES freetype2>=2.10)
+if(NOT WIN32 AND NOT APPLE)
+    list(PREPEND FONT_MODULES fontconfig)
+endif()
+pkg_check_modules(FONTS REQUIRED IMPORTED_TARGET ${FONT_MODULES})
 find_package(Threads REQUIRED)
 
 set(SHOTARADIO_SOURCES
@@ -35,6 +40,7 @@ set(SHOTARADIO_SOURCES
     src/sr_tempo.c
     src/sr_lyrics.c
     src/sr_render.c
+    src/sr_font.c
     src/sr_muxer.c
     src/sr_playlist.c
     src/sr_utils.c
@@ -54,6 +60,9 @@ if(WIN32)
     target_compile_definitions(shotaradio_objects PRIVATE SR_HAVE_WINHTTP=1)
 else()
     list(APPEND SHOTARADIO_SYSTEM_LIBS m)
+    if(APPLE)
+        list(APPEND SHOTARADIO_SYSTEM_LIBS "-framework CoreText" "-framework CoreFoundation")
+    endif()
     if(SHOTARADIO_USE_LIBCURL AND NOT SHOTARADIO_STATIC_DEPS)
         pkg_check_modules(LIBCURL IMPORTED_TARGET libcurl)
         if(LIBCURL_FOUND)
@@ -104,15 +113,18 @@ if(SHOTARADIO_STATIC_DEPS)
     shotaradio_static_pkg(shotaradio_ffmpeg_static FFMPEG)
     shotaradio_static_pkg(shotaradio_fftw_static FFTW3)
     shotaradio_static_pkg(shotaradio_fftwf_static FFTW3F)
+    shotaradio_static_pkg(shotaradio_fonts_static FONTS)
     set(SHOTARADIO_DEPENDENCY_TARGETS
         shotaradio_ffmpeg_static
         shotaradio_fftw_static
-        shotaradio_fftwf_static)
+        shotaradio_fftwf_static
+        shotaradio_fonts_static)
 else()
     set(SHOTARADIO_DEPENDENCY_TARGETS
         PkgConfig::FFMPEG
         PkgConfig::FFTW3
-        PkgConfig::FFTW3F)
+        PkgConfig::FFTW3F
+        PkgConfig::FONTS)
 endif()
 
 target_link_libraries(shotaradio_objects PUBLIC
