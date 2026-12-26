@@ -2154,13 +2154,11 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
     /* Draw minimal bouncing beat bars in spectrogram header right beside the chromagram */
     if (renderer->tempo_visible && renderer->spec_hdr_visible &&
         renderer->tempo_map.valid && renderer->tempo_map.count > 0) {
-        int seg_idx = -1;
-        const SRTempoSegment *seg = sr_tempo_map_segment_at(
-            &renderer->tempo_map, renderer->tempo_position_sec, &seg_idx);
-        if (seg && seg->info.valid && seg->info.beats_per_bar >= 2 &&
-            seg->info.bar_period_sec > 0.05) {
-            const SRTempoInfo *tp = &seg->info;
-            int n = tp->beats_per_bar;
+        SRTempoEval ev;
+        if (sr_tempo_map_eval(&renderer->tempo_map, renderer->tempo_position_sec, &ev) &&
+            ev.valid && ev.beats_per_bar >= 2 && ev.bar_period_sec > 0.05) {
+            int seg_idx = ev.segment_index;
+            int n = ev.beats_per_bar;
             if (n > SR_TEMPO_MAX_BEATS_PER_BAR) n = SR_TEMPO_MAX_BEATS_PER_BAR;
 
             int avail_w = renderer->tempo_anchor_right_x - renderer->tempo_min_x;
@@ -2194,11 +2192,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 float loud_t = clampf((cur_db - (ref_db - 24.0f)) / 26.0f, 0.0f, 1.0f);
                 float loud_scale = 0.22f + 0.78f * powf(loud_t, 0.85f);
 
-                double bar_phase = fmod(pos_sec - tp->downbeat_sec, tp->bar_period_sec);
-                if (bar_phase < 0.0) bar_phase += tp->bar_period_sec;
-                bar_phase /= tp->bar_period_sec;
-                if (bar_phase >= 1.0) bar_phase = 0.0;
-
+                double bar_phase = ev.bar_phase;
                 double cell_pos = bar_phase * (double)n;
                 int active = clampi((int)floor(cell_pos), 0, n - 1);
                 float beat_frac = clampf((float)(cell_pos - (double)active), 0.0f, 1.0f);
@@ -2212,7 +2206,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 }
                 if (active != renderer->tempo_last_active) {
                     if (renderer->tempo_last_active >= 0 &&
-                        (pos_sec - renderer->tempo_last_pos_sec) < tp->bar_period_sec) {
+                        (pos_sec - renderer->tempo_last_pos_sec) < ev.bar_period_sec) {
                         int k = (renderer->tempo_last_active + 1) % n;
                         while (k != active) {
                             renderer->tempo_bar_peak[k] = loud_scale;

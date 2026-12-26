@@ -3063,11 +3063,533 @@ static bool append_meter_subsegments(const float *samples, int num_frames, int s
     return ok;
 }
 
+/* ===== Pass 2b: Automated Gradual BPM Ramp Detection & Continuous Warpmap ===== */
+
+static double onset_alignment_score_uniform(const SROnset *onsets, int num_onsets,
+                                            int samplerate, double bpm, double abs_offset,
+                                            double t_lo, double t_hi) {
+    if (num_onsets <= 0 || bpm <= 0.0) return 0.0;
+    double spb = 60.0 / bpm;
+    const double inv_2s2 = 0.5 / (0.030 * 0.030);
+    double sum = 0.0;
+    int cnt = 0;
+    for (int i = 0; i < num_onsets; i++) {
+        double t = (double)onsets[i].pos / (double)samplerate;
+        if (t < t_lo || t > t_hi) continue;
+        double d = fmod(t - abs_offset, spb);
+        if (d < 0.0) d += spb;
+        if (d > 0.5 * spb) d = spb - d;
+        sum += exp(-d * d * inv_2s2);
+        cnt++;
+    }
+    return (cnt > 0) ? (sum / (double)cnt) : 0.0;
+}
+
+static double onset_alignment_score_times(const SROnset *onsets, int num_onsets,
+                                          int samplerate, const double *beat_times, int num_beats,
+                                          double t_lo, double t_hi) {
+    if (num_onsets <= 0 || num_beats < 2) return 0.0;
+    const double inv_2s2 = 0.5 / (0.030 * 0.030);
+    double sum = 0.0;
+    int cnt = 0;
+    int j = 0;
+    for (int i = 0; i < num_onsets; i++) {
+        double t = (double)onsets[i].pos / (double)samplerate;
+        if (t < t_lo || t > t_hi) continue;
+        while (j + 1 < num_beats && beat_times[j + 1] < t) j++;
+        double d = fabs(t - beat_times[j]);
+        if (j + 1 < num_beats) {
+            double d2 = fabs(beat_times[j + 1] - t);
+            if (d2 < d) d = d2;
+        }
+        sum += exp(-d * d * inv_2s2);
+        cnt++;
+    }
+    return (cnt > 0) ? (sum / (double)cnt) : 0.0;
+}
+
+static bool detect_and_track_bpm_ramp(const float *samples, int num_frames, int samplerate,
+                                      float ref_rms_db,
+                                      const SROnset *onsets, int num_onsets,
+                                      const SRHopFeatures *hf,
+                                      double global_bpm, double global_offset,
+                                      const SRBpmRegion *step_regions, int num_step_regions,
+                                      SRTempoSegment **out_segs, int *out_seg_count,
+                                      SRTempoKnot **out_knots, int *out_knot_count) {
+    *out_segs = NULL;
+    *out_seg_count = 0;
+    *out_knots = NULL;
+    *out_knot_count = 0;
+
+    double duration = (double)num_frames / (double)samplerate;
+    if (duration < 16.0 || num_onsets < 24 || hf->count < 200) return false;
+
+    /* Stage 1: 1s-hop Viterbi local tempo curve across 168 log-spaced BPM states */
+    const double win_sec = 6.0;
+    const double hop_sec = 1.0;
+    int n_wins = (int)floor((duration - win_sec) / hop_sec) + 1;
+    if (n_wins < 8) return false;
+
+    const int n_states = 168;
+    double *state_bpm = malloc((size_t)n_states * sizeof(double));
+    int *state_int = malloc((size_t)n_states * sizeof(int));
+    double *state_log2 = malloc((size_t)n_states * sizeof(double));
+    double *obs = calloc((size_t)n_wins * (size_t)n_states, sizeof(double));
+    bool *win_active = calloc((size_t)n_wins, sizeof(bool));
+    if (!state_bpm || !state_int || !state_log2 || !obs || !win_active) {
+        free(state_bpm); free(state_int); free(state_log2); free(obs); free(win_active);
+        return false;
+    }
+
+    int max_int = 0;
+    for (int s = 0; s < n_states; s++) {
+        double u = (double)s / (double)(n_states - 1);
+        double bpm = AV_MIN_BPM * pow(AV_MAX_BPM / AV_MIN_BPM, u);
+        state_bpm[s] = bpm;
+        state_log2[s] = log2(bpm);
+        state_int[s] = (int)((double)samplerate * 60.0 / bpm + 0.5);
+        if (state_int[s] > max_int) max_int = state_int[s];
+    }
+
+    for (int w = 0; w < n_wins; w++) {
+        double t0 = (double)w * hop_sec;
+        double t1 = t0 + win_sec;
+        if (t1 > duration) t1 = duration;
+        int s0 = (int)(t0 * samplerate);
+        int s1 = (int)(t1 * samplerate);
+        if (slice_rms_db(samples, num_frames, s0, s1) < ref_rms_db - 14.0f) continue;
+
+        int n_sl = 0;
+        SROnset *sl = copy_onsets_slice(onsets, num_onsets, s0, s1, NULL, 0, false, &n_sl);
+        if (!sl || n_sl < 5) { free(sl); continue; }
+
+        SRGapData gd;
+        if (!gap_data_init(&gd, max_int + 2, AV_INTERVAL_DOWNSAMPLE, samplerate, n_sl, sl)) {
+            free(sl);
+            continue;
+        }
+        double min_o = 1e18, max_o = -1e18, mean_o = 0.0;
+        double *row = obs + (size_t)w * (size_t)n_states;
+        for (int s = 0; s < n_states; s++) {
+            double c = get_confidence_for_interval(&gd, state_int[s]);
+            row[s] = c;
+            mean_o += c;
+            if (c < min_o) min_o = c;
+            if (c > max_o) max_o = c;
+        }
+        gap_data_free(&gd);
+        free(sl);
+
+        mean_o /= (double)n_states;
+        double denom = max_o - mean_o;
+        if (denom > 1e-4) {
+            for (int s = 0; s < n_states; s++) {
+                double v = (row[s] - mean_o) / denom;
+                row[s] = (v > 0.0) ? v : 0.0;
+            }
+            win_active[w] = true;
+        } else {
+            for (int s = 0; s < n_states; s++) row[s] = 0.0;
+        }
+    }
+
+    double *dp_prev = calloc((size_t)n_states, sizeof(double));
+    double *dp_curr = calloc((size_t)n_states, sizeof(double));
+    int *bp = calloc((size_t)n_wins * (size_t)n_states, sizeof(int));
+    double *v_bpm = calloc((size_t)n_wins, sizeof(double));
+    if (!dp_prev || !dp_curr || !bp || !v_bpm) {
+        free(dp_prev); free(dp_curr); free(bp); free(v_bpm);
+        free(state_bpm); free(state_int); free(state_log2); free(obs); free(win_active);
+        return false;
+    }
+
+    for (int s = 0; s < n_states; s++) dp_prev[s] = obs[s];
+    for (int w = 1; w < n_wins; w++) {
+        const double *row = obs + (size_t)w * (size_t)n_states;
+        int *bprow = bp + (size_t)w * (size_t)n_states;
+        for (int s = 0; s < n_states; s++) {
+            double best = -1e18;
+            int best_p = s;
+            double ls = state_log2[s];
+            for (int p = 0; p < n_states; p++) {
+                double d = ls - state_log2[p];
+                double val = dp_prev[p] - 65.0 * d * d;
+                if (val > best) {
+                    best = val;
+                    best_p = p;
+                }
+            }
+            dp_curr[s] = best + row[s];
+            bprow[s] = best_p;
+        }
+        memcpy(dp_prev, dp_curr, (size_t)n_states * sizeof(double));
+    }
+
+    int end_s = 0;
+    for (int s = 1; s < n_states; s++) {
+        if (dp_prev[s] > dp_prev[end_s]) end_s = s;
+    }
+    v_bpm[n_wins - 1] = state_bpm[end_s];
+    int cur_s = end_s;
+    for (int w = n_wins - 2; w >= 0; w--) {
+        cur_s = bp[(size_t)(w + 1) * (size_t)n_states + (size_t)cur_s];
+        v_bpm[w] = state_bpm[cur_s];
+    }
+
+    free(dp_prev); free(dp_curr); free(bp);
+    free(state_bpm); free(state_int); free(state_log2); free(obs);
+
+    /* Stage 2: Monotonic gradual ramp gate (reject constant-BPM tracks and abrupt step switches) */
+    double vmin = 1e9, vmax = -1e9;
+    int active_cnt = 0;
+    for (int w = 1; w < n_wins - 1; w++) {
+        if (!win_active[w]) continue;
+        if (v_bpm[w] < vmin) vmin = v_bpm[w];
+        if (v_bpm[w] > vmax) vmax = v_bpm[w];
+        active_cnt++;
+    }
+    if (active_cnt < 6 || vmin <= 0.0 || (vmax - vmin) / vmin < 0.06) {
+        free(win_active); free(v_bpm);
+        return false;
+    }
+
+    bool has_ramp = false;
+    double ramp_t0 = 0.0, ramp_t1 = duration;
+    for (int dir = 0; dir < 2 && !has_ramp; dir++) {
+        int sign = (dir == 0) ? 1 : -1;
+        int start = 0;
+        while (start < n_wins) {
+            if (!win_active[start]) { start++; continue; }
+            int end = start;
+            while (end + 1 < n_wins && win_active[end + 1]) {
+                double diff_rel = (v_bpm[end + 1] - v_bpm[end]) / v_bpm[end];
+                if (sign * diff_rel >= -0.005) end++;
+                else break;
+            }
+            if (end - start >= 4) {
+                double b0 = v_bpm[start], b1 = v_bpm[end];
+                double lo_b = (b0 < b1) ? b0 : b1;
+                double hi_b = (b0 < b1) ? b1 : b0;
+                if (lo_b > 0.0 && (hi_b - lo_b) / lo_b >= 0.05) {
+                    /* Require >= 3 consecutive interior windows strictly between 15% and 85% */
+                    double mlo = lo_b + 0.15 * (hi_b - lo_b);
+                    double mhi = hi_b - 0.15 * (hi_b - lo_b);
+                    int run = 0, max_run = 0;
+                    for (int k = start; k <= end; k++) {
+                        if (v_bpm[k] > mlo && v_bpm[k] < mhi) {
+                            run++;
+                            if (run > max_run) max_run = run;
+                        } else {
+                            run = 0;
+                        }
+                    }
+                    if (max_run >= 3) {
+                        has_ramp = true;
+                        ramp_t0 = (double)start * hop_sec + 0.5 * win_sec;
+                        ramp_t1 = (double)end * hop_sec + 0.5 * win_sec;
+                        break;
+                    }
+                }
+            }
+            start = end + 1;
+        }
+    }
+    free(win_active);
+
+    if (!has_ramp) {
+        free(v_bpm);
+        return false;
+    }
+
+    /* Smooth v_bpm with a 5-point triangular kernel for DP guidance */
+    double *bpm_sm = malloc((size_t)n_wins * sizeof(double));
+    if (!bpm_sm) { free(v_bpm); return false; }
+    for (int w = 0; w < n_wins; w++) {
+        static const double kw[5] = { 1.0, 2.0, 3.0, 2.0, 1.0 };
+        double num = 0.0, den = 0.0;
+        for (int j = -2; j <= 2; j++) {
+            int idx = w + j;
+            if (idx < 0) idx = 0;
+            if (idx >= n_wins) idx = n_wins - 1;
+            num += kw[j + 2] * v_bpm[idx];
+            den += kw[j + 2];
+        }
+        bpm_sm[w] = num / den;
+    }
+    free(v_bpm);
+
+    /* Stage 3: Guided Ellis DP beat tracker over hop-rate onset function */
+    int nh = hf->count;
+    double hop_rate = (double)samplerate / (double)ONSET_HOP_SIZE;
+    float *o_fn = malloc((size_t)nh * sizeof(float));
+    float *l_fn = malloc((size_t)nh * sizeof(float));
+    double *dp = calloc((size_t)nh, sizeof(double));
+    int *dp_bp = calloc((size_t)nh, sizeof(int));
+    if (!o_fn || !l_fn || !dp || !dp_bp) {
+        free(o_fn); free(l_fn); free(dp); free(dp_bp); free(bpm_sm);
+        return false;
+    }
+    memcpy(o_fn, hf->odf, (size_t)nh * sizeof(float));
+    memcpy(l_fn, hf->low_flux, (size_t)nh * sizeof(float));
+    local_rms_normalize(o_fn, nh, 64);
+    local_rms_normalize(l_fn, nh, 64);
+    for (int h = 0; h < nh; h++) {
+        float v = 0.60f * o_fn[h] + 0.40f * l_fn[h];
+        o_fn[h] = (v > 0.0f) ? v : 0.0f;
+    }
+    free(l_fn);
+
+    for (int h = 0; h < nh; h++) {
+        double t = (double)h / hop_rate;
+        double wf = (t - 0.5 * win_sec) / hop_sec;
+        double bpm_h;
+        if (wf <= 0.0) bpm_h = bpm_sm[0];
+        else if (wf >= (double)(n_wins - 1)) bpm_h = bpm_sm[n_wins - 1];
+        else {
+            int wi = (int)floor(wf);
+            double frac = wf - (double)wi;
+            bpm_h = bpm_sm[wi] * (1.0 - frac) + bpm_sm[wi + 1] * frac;
+        }
+        double P = (60.0 / bpm_h) * hop_rate;
+        int d_lo = (int)lround(0.65 * P);
+        int d_hi = (int)lround(1.45 * P);
+        if (d_lo < 20) d_lo = 20;
+
+        double best = 0.0;
+        int best_p = -1;
+        for (int d = d_lo; d <= d_hi; d++) {
+            int p = h - d;
+            if (p < 0) break;
+            double ratio = log((double)d / P);
+            double sc = dp[p] - 4.5 * ratio * ratio;
+            if (best_p < 0 || sc > best) {
+                best = sc;
+                best_p = p;
+            }
+        }
+        dp[h] = (double)o_fn[h] + ((best_p >= 0) ? best : 0.0);
+        dp_bp[h] = best_p;
+    }
+    free(o_fn);
+    free(bpm_sm);
+
+    int tail_start = nh - (int)lround(2.0 * hop_rate);
+    if (tail_start < 0) tail_start = 0;
+    int end_h = tail_start;
+    for (int h = tail_start + 1; h < nh; h++) {
+        if (dp[h] > dp[end_h]) end_h = h;
+    }
+    free(dp);
+
+    int *rev_h = malloc((size_t)nh * sizeof(int));
+    if (!rev_h) { free(dp_bp); return false; }
+    int nb = 0;
+    for (int h = end_h; h >= 0 && nb < nh; ) {
+        rev_h[nb++] = h;
+        int p = dp_bp[h];
+        if (p < 0 || p >= h) break;
+        h = p;
+    }
+    free(dp_bp);
+
+    if (nb < 16) {
+        free(rev_h);
+        return false;
+    }
+
+    double *beat_times = malloc((size_t)nb * sizeof(double));
+    if (!beat_times) { free(rev_h); return false; }
+    for (int i = 0; i < nb; i++) {
+        beat_times[i] = (double)rev_h[nb - 1 - i] / hop_rate;
+    }
+    free(rev_h);
+
+    /* Stage 4: Held-out onset alignment regression gate */
+    double dp_full = onset_alignment_score_times(onsets, num_onsets, samplerate,
+                                                 beat_times, nb, 0.0, duration);
+    double glb_full = onset_alignment_score_uniform(onsets, num_onsets, samplerate,
+                                                    global_bpm, global_offset, 0.0, duration);
+    bool pass_gate = (dp_full >= glb_full * 1.25 && dp_full > 0.30);
+
+    if (pass_gate && num_step_regions >= 2 && step_regions != NULL) {
+        double dp_ramp = onset_alignment_score_times(onsets, num_onsets, samplerate,
+                                                     beat_times, nb, ramp_t0, ramp_t1);
+        double step_ramp_sum = 0.0;
+        int step_ramp_cnt = 0;
+        for (int r = 0; r < num_step_regions; r++) {
+            double lo = (step_regions[r].start_sec > ramp_t0) ? step_regions[r].start_sec : ramp_t0;
+            double hi = (step_regions[r].end_sec < ramp_t1) ? step_regions[r].end_sec : ramp_t1;
+            if (hi <= lo) continue;
+            int n_sl = 0;
+            SROnset *sl = copy_onsets_slice(onsets, num_onsets,
+                                            (int)(lo * samplerate), (int)(hi * samplerate),
+                                            NULL, 0, false, &n_sl);
+            if (sl && n_sl >= 4) {
+                SRGapData gd;
+                int buf = (int)((double)samplerate * 60.0 / step_regions[r].bpm + 4.0);
+                double off_r = lo;
+                if (gap_data_init(&gd, buf, 1, samplerate, n_sl, sl)) {
+                    off_r = lo + get_base_offset_value(&gd, samplerate, step_regions[r].bpm);
+                    gap_data_free(&gd);
+                }
+                double sc_r = onset_alignment_score_uniform(onsets, num_onsets, samplerate,
+                                                            step_regions[r].bpm, off_r, lo, hi);
+                step_ramp_sum += sc_r * (double)n_sl;
+                step_ramp_cnt += n_sl;
+            }
+            free(sl);
+        }
+        if (step_ramp_cnt > 0) {
+            double step_ramp = step_ramp_sum / (double)step_ramp_cnt;
+            if (dp_ramp < step_ramp * 1.08) {
+                pass_gate = false;
+            }
+        }
+    }
+
+    if (!pass_gate) {
+        free(beat_times);
+        return false;
+    }
+
+    /* Stage 5: Meter, downbeat & analytic piecewise-linear-rate SRTempoKnot construction */
+    float *ibis = malloc((size_t)(nb - 1) * sizeof(float));
+    float *ibi_scr = malloc((size_t)(nb - 1) * sizeof(float));
+    if (!ibis || !ibi_scr) {
+        free(ibis); free(ibi_scr); free(beat_times);
+        return false;
+    }
+    for (int i = 0; i < nb - 1; i++) ibis[i] = (float)(beat_times[i + 1] - beat_times[i]);
+    double med_spb = (double)float_median_qsort(ibis, nb - 1, ibi_scr);
+    free(ibis); free(ibi_scr);
+    if (med_spb < 0.25 || med_spb > 1.0) med_spb = 60.0 / global_bpm;
+    double med_bpm = 60.0 / med_spb;
+
+    SRBeatFeatures bf;
+    if (!extract_beat_features_from_times(samples, num_frames, samplerate, hf,
+                                          beat_times, nb, med_spb, false, &bf)) {
+        free(beat_times);
+        return false;
+    }
+    SRMeterResult mr = classify_meter_slice(&bf, 0, bf.num_beats, med_bpm);
+    int m = (mr.sig_num >= 2 && mr.sig_num <= SR_TEMPO_MAX_BEATS_PER_BAR) ? mr.sig_num : 4;
+    if (mr.is_dotted_q_68) m = 2;
+    int db_phase = refine_downbeat_phase(&bf, 0, bf.num_beats, m, true);
+    beat_features_free(&bf);
+
+    /* Sample one knot per bar (every m beats), plus boundary knots at 0.0 and duration */
+    int max_knots = nb / m + 4;
+    int *bar_bi = malloc((size_t)max_knots * sizeof(int));
+    if (!bar_bi) { free(beat_times); return false; }
+    int nbars = 0;
+    for (int bi = db_phase; bi < nb; bi += m) {
+        bar_bi[nbars++] = bi;
+    }
+    if (nbars < 3) {
+        free(bar_bi);
+        free(beat_times);
+        return false;
+    }
+
+    int nk = nbars + 2;
+    SRTempoKnot *knots = calloc((size_t)nk, sizeof(SRTempoKnot));
+    double *r_bar = calloc((size_t)nk, sizeof(double));
+    if (!knots || !r_bar) {
+        free(knots); free(r_bar); free(bar_bi); free(beat_times);
+        return false;
+    }
+
+    int kcount = 0;
+    /* Interior bar knots */
+    for (int j = 0; j < nbars; j++) {
+        int bi = bar_bi[j];
+        knots[1 + j].t = beat_times[bi];
+        knots[1 + j].phase = (double)(bi - db_phase) / (double)m;
+    }
+    /* Compute average bar rate per bar interval */
+    for (int j = 0; j < nbars - 1; j++) {
+        double dt = knots[1 + j + 1].t - knots[1 + j].t;
+        if (dt < 0.2) dt = 0.2;
+        r_bar[1 + j] = (knots[1 + j + 1].phase - knots[1 + j].phase) / dt;
+    }
+    /* Leading knot at t = 0.0 */
+    double r_lead = r_bar[1];
+    double r_tail = r_bar[nbars - 1];
+    if (knots[1].t > 1e-4) {
+        knots[0].t = 0.0;
+        knots[0].phase = knots[1].phase - r_lead * knots[1].t;
+        r_bar[0] = r_lead;
+        kcount = 1;
+    }
+    if (kcount == 0) {
+        memmove(knots, knots + 1, (size_t)nbars * sizeof(SRTempoKnot));
+        memmove(r_bar, r_bar + 1, (size_t)nbars * sizeof(double));
+        kcount = nbars;
+    } else {
+        kcount = nbars + 1;
+    }
+    /* Trailing knot at t = duration */
+    if (duration > knots[kcount - 1].t + 1e-4) {
+        double dt_end = duration - knots[kcount - 1].t;
+        knots[kcount].t = duration;
+        knots[kcount].phase = knots[kcount - 1].phase + r_tail * dt_end;
+        r_bar[kcount - 1] = r_tail;
+        kcount++;
+    }
+
+    /* Assign smooth, positive, zero-drift rate & slope on every interval */
+    for (int k = 0; k < kcount; k++) {
+        double rk;
+        if (k == 0) rk = r_bar[0];
+        else if (k == kcount - 1) rk = r_bar[kcount - 2];
+        else rk = 0.5 * (r_bar[k - 1] + r_bar[k]);
+        if (k < kcount - 1) {
+            if (rk < 0.75 * r_bar[k]) rk = 0.75 * r_bar[k];
+            if (rk > 1.25 * r_bar[k]) rk = 1.25 * r_bar[k];
+        }
+        knots[k].rate = (rk > 0.05) ? rk : 0.05;
+        knots[k].bpm = knots[k].rate * (double)m * 60.0;
+    }
+    for (int k = 0; k < kcount - 1; k++) {
+        double dt = knots[k + 1].t - knots[k].t;
+        if (dt > 1e-4) {
+            knots[k].slope = 2.0 * (r_bar[k] - knots[k].rate) / dt;
+        } else {
+            knots[k].slope = 0.0;
+        }
+    }
+    knots[kcount - 1].slope = 0.0;
+
+    free(r_bar);
+    free(bar_bi);
+
+    SRTempoSegment *segs = calloc(1, sizeof(SRTempoSegment));
+    if (!segs) { free(knots); free(beat_times); return false; }
+    segs[0].start_sec = 0.0;
+    segs[0].end_sec = duration;
+    segs[0].info.valid = true;
+    segs[0].info.bpm = med_bpm;
+    segs[0].info.offset_sec = beat_times[db_phase];
+    segs[0].info.downbeat_sec = beat_times[db_phase];
+    segs[0].info.bar_period_sec = (double)m * med_spb;
+    segs[0].info.confidence = 0.85f;
+    segs[0].info.meter_confidence = mr.confidence;
+    populate_meter_metadata(&segs[0].info, mr.sig_num, mr.sig_den, mr.is_compound, mr.split_first);
+
+    free(beat_times);
+    *out_segs = segs;
+    *out_seg_count = 1;
+    *out_knots = knots;
+    *out_knot_count = kcount;
+    return true;
+}
+
 /* ===== Public API ===== */
 
 void sr_tempo_map_free(SRTempoMap *map) {
     if (!map) return;
     free(map->segments);
+    free(map->knots);
     memset(map, 0, sizeof(*map));
 }
 
@@ -3080,12 +3602,73 @@ bool sr_tempo_map_copy(SRTempoMap *dst, const SRTempoMap *src) {
     dst->segments = malloc((size_t)src->count * sizeof(SRTempoSegment));
     if (!dst->segments) return false;
     memcpy(dst->segments, src->segments, (size_t)src->count * sizeof(SRTempoSegment));
+    if (src->knots && src->knot_count > 0) {
+        dst->knots = malloc((size_t)src->knot_count * sizeof(SRTempoKnot));
+        if (!dst->knots) {
+            free(dst->segments);
+            dst->segments = NULL;
+            return false;
+        }
+        memcpy(dst->knots, src->knots, (size_t)src->knot_count * sizeof(SRTempoKnot));
+        dst->knot_count = src->knot_count;
+    }
     dst->valid = true;
     dst->count = src->count;
     dst->duration_sec = src->duration_sec;
     dst->min_bpm = src->min_bpm;
     dst->max_bpm = src->max_bpm;
     dst->ref_rms_db = src->ref_rms_db;
+    return true;
+}
+
+bool sr_tempo_map_eval(const SRTempoMap *map, double time_sec, SRTempoEval *out_eval) {
+    if (!out_eval) return false;
+    memset(out_eval, 0, sizeof(*out_eval));
+    int seg_idx = -1;
+    const SRTempoSegment *seg = sr_tempo_map_segment_at(map, time_sec, &seg_idx);
+    if (!seg || !seg->info.valid || seg->info.beats_per_bar < 2 || seg->info.bar_period_sec <= 0.05) {
+        return false;
+    }
+
+    const SRTempoInfo *tp = &seg->info;
+    out_eval->valid = true;
+    out_eval->segment_index = seg_idx;
+    out_eval->beats_per_bar = tp->beats_per_bar;
+    out_eval->time_sig_num = tp->time_sig_num;
+    out_eval->time_sig_den = tp->time_sig_den;
+
+    if (map->knots && map->knot_count >= 2) {
+        int lo = 0, hi = map->knot_count - 2;
+        if (time_sec <= map->knots[0].t) lo = 0;
+        else if (time_sec >= map->knots[hi + 1].t) lo = hi;
+        else {
+            while (lo < hi) {
+                int mid = (lo + hi + 1) / 2;
+                if (map->knots[mid].t <= time_sec) lo = mid;
+                else hi = mid - 1;
+            }
+        }
+        const SRTempoKnot *kn = &map->knots[lo];
+        double u = time_sec - kn->t;
+        double phase = kn->phase + kn->rate * u + 0.5 * kn->slope * u * u;
+        double inst_rate = kn->rate + kn->slope * u;
+        if (inst_rate < 0.05) inst_rate = 0.05;
+        double bp = fmod(phase, 1.0);
+        if (bp < 0.0) bp += 1.0;
+        if (bp >= 1.0) bp = 0.0;
+        out_eval->bar_phase = bp;
+        out_eval->bar_period_sec = 1.0 / inst_rate;
+        out_eval->bpm = inst_rate * (double)tp->beats_per_bar * 60.0;
+        return true;
+    }
+
+    double bp = fmod(time_sec - tp->downbeat_sec, tp->bar_period_sec);
+    if (bp < 0.0) bp += tp->bar_period_sec;
+    bp /= tp->bar_period_sec;
+    if (bp >= 1.0) bp = 0.0;
+    out_eval->bar_phase = bp;
+    out_eval->bar_period_sec = tp->bar_period_sec;
+    out_eval->bpm = tp->bpm;
     return true;
 }
 
@@ -3156,8 +3739,19 @@ bool sr_tempo_map_analyze_pcm(const float *mono_samples, int num_frames,
     SRTempoSegment *segs = NULL;
     int seg_count = 0;
     int seg_cap = 0;
+    SRTempoKnot *knots = NULL;
+    int knot_count = 0;
 
-    if (num_regions <= 1) {
+    /* Pass 2b: Check for genuine automated gradual BPM ramps (falls through to constant/step if none) */
+    bool used_ramp = detect_and_track_bpm_ramp(mono_samples, num_frames, sample_rate,
+                                               ref_rms_db, onsets.data, onsets.count, &hf,
+                                               global_bpm, global_offset,
+                                               regions, num_regions,
+                                               &segs, &seg_count, &knots, &knot_count);
+
+    if (used_ramp) {
+        /* Ramp warpmap built cleanly; skip piecewise-constant segmentation */
+    } else if (num_regions <= 1) {
         append_meter_subsegments(mono_samples, num_frames, sample_rate, &hf,
                                  0.0, duration_sec,
                                  global_bpm, global_offset, global_conf,
@@ -3218,19 +3812,31 @@ bool sr_tempo_map_analyze_pcm(const float *mono_samples, int num_frames,
 
     if (seg_count <= 0 || !segs) {
         free(segs);
+        free(knots);
         return false;
     }
 
     out_map->valid = true;
     out_map->segments = segs;
     out_map->count = seg_count;
+    out_map->knots = knots;
+    out_map->knot_count = knot_count;
     out_map->duration_sec = duration_sec;
     out_map->min_bpm = segs[0].info.bpm;
     out_map->max_bpm = segs[0].info.bpm;
     out_map->ref_rms_db = ref_rms_db;
-    for (int i = 1; i < seg_count; i++) {
-        if (segs[i].info.bpm < out_map->min_bpm) out_map->min_bpm = segs[i].info.bpm;
-        if (segs[i].info.bpm > out_map->max_bpm) out_map->max_bpm = segs[i].info.bpm;
+    if (knots && knot_count >= 2) {
+        out_map->min_bpm = knots[0].bpm;
+        out_map->max_bpm = knots[0].bpm;
+        for (int k = 1; k < knot_count; k++) {
+            if (knots[k].bpm < out_map->min_bpm) out_map->min_bpm = knots[k].bpm;
+            if (knots[k].bpm > out_map->max_bpm) out_map->max_bpm = knots[k].bpm;
+        }
+    } else {
+        for (int i = 1; i < seg_count; i++) {
+            if (segs[i].info.bpm < out_map->min_bpm) out_map->min_bpm = segs[i].info.bpm;
+            if (segs[i].info.bpm > out_map->max_bpm) out_map->max_bpm = segs[i].info.bpm;
+        }
     }
 
     return true;

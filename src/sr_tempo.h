@@ -41,10 +41,31 @@ typedef struct SRTempoSegment {
     SRTempoInfo info;
 } SRTempoSegment;
 
+typedef struct SRTempoKnot {
+    double t;      /* Timestamp in seconds */
+    double phase;  /* Cumulative bar count at time t (bar_phase = fract(phase)) */
+    double rate;   /* Instantaneous bar rate in bars/sec at time t */
+    double slope;  /* Linear bar-rate acceleration in bars/sec^2 on [t_k, t_{k+1}) */
+    double bpm;    /* Instantaneous musical BPM at time t */
+} SRTempoKnot;
+
+typedef struct SRTempoEval {
+    bool valid;
+    int segment_index;
+    double bpm;
+    double bar_period_sec;
+    double bar_phase; /* Continuous bar phase in [0.0, 1.0) */
+    int beats_per_bar;
+    int time_sig_num;
+    int time_sig_den;
+} SRTempoEval;
+
 typedef struct SRTempoMap {
     bool valid;
     SRTempoSegment *segments;
     int count;
+    SRTempoKnot *knots; /* Optional continuous tempo-ramp warpmap (NULL for constant/step tracks) */
+    int knot_count;
     double duration_sec;
     double min_bpm;
     double max_bpm;
@@ -79,6 +100,12 @@ bool sr_tempo_map_copy(SRTempoMap *dst, const SRTempoMap *src);
 const SRTempoSegment *sr_tempo_map_segment_at(const SRTempoMap *map,
                                               double time_sec,
                                               int *out_index);
+
+/**
+ * Evaluate continuous bar phase, instantaneous BPM, and meter metadata at time_sec.
+ * Handles constant-BPM tracks, abrupt BPM switches, and smooth automated BPM ramps.
+ */
+bool sr_tempo_map_eval(const SRTempoMap *map, double time_sec, SRTempoEval *out_eval);
 
 /**
  * Single-tempo compatibility wrappers (return the first segment of the analyzed map).
