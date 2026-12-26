@@ -14,9 +14,18 @@
 #include <stdbool.h>
 
 /* ===== Frame Buffer ===== */
+#define SR_FRAME_BAND_HEIGHT 32
+
+enum {
+    SR_BAND_DRAWN = 1,
+    SR_BAND_RESTORED = 2,
+    SR_BAND_SAVED = 4,
+};
 
 typedef struct SRFrameBuffer {
     uint8_t *data;
+    uint8_t *saved_rows;
+    uint8_t *band_flags;
     int width;
     int height;
     int stride;          /* Bytes per row (may include padding) */
@@ -75,6 +84,7 @@ typedef struct SRRenderer {
     int overlay_w;
     int overlay_h;
     bool cache_valid;
+    uint64_t cache_generation;
 
     /* Configuration */
     SRLayout layout;

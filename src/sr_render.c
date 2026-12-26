@@ -182,6 +182,28 @@ static inline void blend_pixel_overlay(uint8_t *dst, uint8_t r, uint8_t g, uint8
 
 /* ===== Basic Drawing Primitives ===== */
 
+static inline size_t band_bytes(const SRFrameBuffer *fb, int y) {
+    int rows = fb->height - y;
+    if (rows > SR_FRAME_BAND_HEIGHT) rows = SR_FRAME_BAND_HEIGHT;
+    return (size_t)rows * fb->stride;
+}
+
+static inline uint8_t *writable_row(SRFrameBuffer *fb, int y) {
+    if (fb->band_flags) {
+        int band = y / SR_FRAME_BAND_HEIGHT;
+        uint8_t flags = fb->band_flags[band];
+        if (!(flags & SR_BAND_DRAWN)) {
+            if (!(flags & SR_BAND_SAVED)) {
+                int first_y = band * SR_FRAME_BAND_HEIGHT;
+                size_t offset = (size_t)first_y * fb->stride;
+                memcpy(fb->saved_rows + offset, fb->data + offset, band_bytes(fb, first_y));
+            }
+            fb->band_flags[band] = flags | SR_BAND_DRAWN | SR_BAND_SAVED;
+        }
+    }
+    return fb->data + (size_t)y * fb->stride;
+}
+
 static void blit_rgba(SRFrameBuffer *fb, int dx, int dy,
                       const uint8_t *src, int sw, int sh, int src_stride) {
     int x0 = dx < 0 ? -dx : 0;
@@ -192,7 +214,7 @@ static void blit_rgba(SRFrameBuffer *fb, int dx, int dy,
 
     for (int y = y0; y < y1; y++) {
         const uint8_t *sp = src + (size_t)y * (size_t)src_stride + (size_t)x0 * 4;
-        uint8_t *dp = fb->data + (size_t)(dy + y) * (size_t)fb->stride + (size_t)(dx + x0) * 4;
+        uint8_t *dp = writable_row(fb, dy + y) + (size_t)(dx + x0) * 4;
         for (int x = x0; x < x1; x++) {
             uint8_t sa = sp[3];
             if (sa > 0) {
@@ -221,7 +243,7 @@ static void fill_rect_blend(SRFrameBuffer *fb, int x, int y, int w, int h,
     if (ca == 0) return;
 
     for (int py = y0; py < y1; py++) {
-        uint8_t *row = fb->data + (size_t)py * (size_t)fb->stride + (size_t)x0 * 4;
+        uint8_t *row = writable_row(fb, py) + (size_t)x0 * 4;
         if (is_overlay) {
             for (int px = x0; px < x1; px++) {
                 blend_pixel_overlay(row, cr, cg, cb, ca);
@@ -260,6 +282,10 @@ static void fill_rect_gradient_h(SRFrameBuffer *fb, int x, int y, int w, int h,
     int x1 = clampi(x + w, 0, fb->width);
     int y1 = clampi(y + h, 0, fb->height);
     if (x0 >= x1 || y0 >= y1) return;
+
+    if (fb->band_flags) {
+        for (int y = y0; y < y1; y++) writable_row(fb, y);
+    }
 
     float inv_full = 1.0f / (float)full_w;
     for (int px = x0; px < x1; px++) {
@@ -748,7 +774,7 @@ static void draw_text_crisp(SRFrameBuffer *fb, int x, int y,
     for (int py = 0; py < h; py++) {
         int dy = y + py;
         if (dy < 0 || dy >= fb->height) continue;
-        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+        uint8_t *drow = writable_row(fb, dy);
         const uint8_t *srow = alpha + (size_t)py * (size_t)w;
         for (int px = 0; px < w; px++) {
             int dx = x + px;
@@ -833,7 +859,7 @@ static void draw_time_str(SRFrameBuffer *fb, const SRRenderer *renderer,
             for (int py = 0; py < gh; py++) {
                 int dy = cell_y + py;
                 if (dy < 0 || dy >= fb->height) continue;
-                uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+                uint8_t *drow = writable_row(fb, dy);
                 const uint8_t *srow = bmp + (size_t)py * (size_t)gw;
                 for (int px = 0; px < gw; px++) {
                     int dx = cell_x + px;
@@ -936,7 +962,7 @@ static int draw_hud_str(SRFrameBuffer *fb, const SRRenderer *renderer,
             for (int py = 0; py < gh; py++) {
                 int dy = cell_y + py;
                 if (dy < 0 || dy >= fb->height) continue;
-                uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+                uint8_t *drow = writable_row(fb, dy);
                 const uint8_t *srow = bmp + (size_t)py * (size_t)gw;
                 for (int px = 0; px < gw; px++) {
                     int dx = cell_x + px;
@@ -1508,7 +1534,7 @@ static void draw_alpha_clipped(SRFrameBuffer *fb, int x, int y,
     for (int py = 0; py < h; py++) {
         int dy = y + py;
         if (dy < y0 || dy >= y1) continue;
-        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+        uint8_t *drow = writable_row(fb, dy);
         const uint8_t *srow = alpha + (size_t)py * (size_t)w;
         for (int px = 0; px < w; px++) {
             int dx = x + px;
@@ -1637,7 +1663,7 @@ static void draw_alpha_optical(SRFrameBuffer *fb, float dst_x, float dst_y,
     float chroma_y = chroma_px * 0.32f;
 
     for (int dy = dy0; dy < dy1; dy++) {
-        uint8_t *drow = fb->data + (size_t)dy * (size_t)fb->stride;
+        uint8_t *drow = writable_row(fb, dy);
         float sy = cy + (((float)dy - dst_y) - cy) * inv_sy;
 
         for (int dx = dx0; dx < dx1; dx++) {
@@ -1951,9 +1977,10 @@ static void draw_baseline_hairline(SRFrameBuffer *base, int x, int y, int w) {
 
 static void sr_renderer_build_cache(SRRenderer *renderer) {
     SRFrameBuffer base = renderer->frame;
-    base.data = renderer->base_rgba;
+    base.band_flags = NULL;
+    if (renderer->layout.spectrum_fullscreen) base.data = renderer->base_rgba;
 
-    SRFrameBuffer overlay = renderer->frame;
+    SRFrameBuffer overlay = base;
     overlay.data = renderer->overlay_rgba;
 
     int w = base.width;
@@ -2428,7 +2455,12 @@ static void sr_renderer_build_cache(SRRenderer *renderer) {
         renderer->overlay_h = h;
     }
 
+    if (renderer->frame.band_flags) {
+        size_t count = ((size_t)h + SR_FRAME_BAND_HEIGHT - 1) / SR_FRAME_BAND_HEIGHT;
+        memset(renderer->frame.band_flags, 0, count);
+    }
     renderer->cache_valid = true;
+    renderer->cache_generation++;
 }
 
 /* ===== Public API ===== */
@@ -2461,8 +2493,16 @@ SRRenderer *sr_renderer_create(int width, int height,
     }
 
     renderer->base_rgba = malloc((size_t)width * (size_t)height * 4);
-    renderer->overlay_rgba = malloc((size_t)width * (size_t)height * 4);
-    if (!renderer->base_rgba || !renderer->overlay_rgba) {
+    if (layout->spectrum_fullscreen) {
+        renderer->overlay_rgba = malloc((size_t)width * (size_t)height * 4);
+    } else {
+        /* Back up rows on first write so static rows never touch this buffer. */
+        size_t count = ((size_t)height + SR_FRAME_BAND_HEIGHT - 1) / SR_FRAME_BAND_HEIGHT;
+        renderer->frame.band_flags = calloc(count, 1);
+        renderer->frame.saved_rows = renderer->base_rgba;
+    }
+    if (!renderer->base_rgba || (layout->spectrum_fullscreen
+        ? !renderer->overlay_rgba : !renderer->frame.band_flags)) {
         sr_set_error("Failed to allocate render caches");
         sr_renderer_destroy(renderer);
         return NULL;
@@ -2503,6 +2543,7 @@ void sr_renderer_destroy(SRRenderer *renderer) {
     if (!renderer) return;
 
     free(renderer->frame.data);
+    free(renderer->frame.band_flags);
     free(renderer->base_rgba);
     free(renderer->overlay_rgba);
     sr_fonts_destroy(renderer->fonts);
@@ -2762,20 +2803,35 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         renderer->cache_valid = false;
     }
 
+    bool bars_changed = bars && num_bars > 0 && num_bars != renderer->cached_num_bars;
+    bool fullscreen = renderer->layout.spectrum_fullscreen;
+    if (bars_changed && !fullscreen) {
+        renderer->cached_num_bars = num_bars;
+        renderer->cache_valid = false;
+    }
+
     if (!renderer->cache_valid) {
         sr_renderer_build_cache(renderer);
     }
 
-    if (bars && num_bars > 0 && num_bars != renderer->cached_num_bars) {
+    if (bars_changed && (fullscreen || (renderer->layout.spectrum_height > 0 &&
+        (!renderer->bar_grad_lut || !renderer->bar_row_shade)))) {
         rebuild_spectrum_luts(renderer, num_bars);
-        if (!renderer->layout.spectrum_fullscreen) {
-            renderer->cache_valid = false;
-            sr_renderer_build_cache(renderer);
-        }
     }
 
-    /* Start from cached base frame */
-    memcpy(fb->data, renderer->base_rgba, (size_t)fb->height * (size_t)fb->stride);
+    if (fb->band_flags) {
+        for (int y = 0, band = 0; y < fb->height; y += SR_FRAME_BAND_HEIGHT, band++) {
+            uint8_t flags = fb->band_flags[band];
+            fb->band_flags[band] = flags & SR_BAND_SAVED;
+            if (flags & SR_BAND_DRAWN) {
+                size_t offset = (size_t)y * fb->stride;
+                memcpy(fb->data + offset, fb->saved_rows + offset, band_bytes(fb, y));
+                fb->band_flags[band] |= SR_BAND_RESTORED;
+            }
+        }
+    } else {
+        memcpy(fb->data, renderer->base_rgba, (size_t)fb->height * fb->stride);
+    }
 
     /* Draw sharp hard-edged spectrum bars */
     if (bars && num_bars > 0 && renderer->bar_grad_lut && renderer->spec_bar_w > 0) {
@@ -2784,7 +2840,6 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
         int origin_x = renderer->spec_origin_x;
         int bar_w = renderer->spec_bar_w;
         int gap = renderer->spec_bar_gap;
-        bool fullscreen = renderer->layout.spectrum_fullscreen;
 
         int peak_r = color_r(renderer->colors.spectrum_peak);
         int peak_g = color_g(renderer->colors.spectrum_peak);
@@ -2904,7 +2959,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 for (int ry = 0; ry < top_edge_rows; ry++) {
                     int py = top_y + ry;
                     if (py < 0 || py >= fb->height) continue;
-                    uint8_t *drow = fb->data + (size_t)py * (size_t)fb->stride + (size_t)px0 * 4;
+                    uint8_t *drow = writable_row(fb, py) + (size_t)px0 * 4;
                     for (int px = px0; px < px1; px++) {
                         drow[0] = (uint8_t)((t_sr + drow[0] * t_inv) / 255);
                         drow[1] = (uint8_t)((t_sg + drow[1] * t_inv) / 255);
@@ -2944,7 +2999,7 @@ void sr_renderer_draw_frame(SRRenderer *renderer, const float *bars, int num_bar
                 int sg = cg * a + 127;
                 int sb = cb * a + 127;
 
-                uint8_t *drow = fb->data + (size_t)py * (size_t)fb->stride + (size_t)px0 * 4;
+                uint8_t *drow = writable_row(fb, py) + (size_t)px0 * 4;
                 for (int px = px0; px < px1; px++) {
                     drow[0] = (uint8_t)((sr + drow[0] * inv) / 255);
                     drow[1] = (uint8_t)((sg + drow[1] * inv) / 255);

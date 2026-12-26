@@ -28,6 +28,12 @@ typedef struct SRMuxer {
     enum AVPixelFormat av_pix_fmt;
     int video_frame_size;
     struct SwsContext *sws_ctx;
+    struct SwsContext *sws_threaded_ctx;
+    AVFrame *sws_src;
+    AVFrame *sws_dst;
+    AVPacket *video_packet;
+    bool cached_video;
+    uint64_t cached_base_generation;
     int64_t video_pts;
 
     /* Audio (float interleaved) */
@@ -77,11 +83,13 @@ void sr_muxer_destroy(SRMuxer *muxer);
  * @param muxer Muxer instance
  * @param rgba_data RGBA frame data (interleaved, 4 bytes per pixel)
  * @param stride Row stride in bytes (typically width * 4)
+ * @param band_flags Renderer bands changed since the previous video write (optional)
+ * @param base_generation Renderer cache generation, advanced on each rebuild
  * @return SR_OK on success, error code on failure
  */
-SRError sr_muxer_write_video(SRMuxer *muxer,
-                             const uint8_t *rgba_data,
-                             int stride);
+SRError sr_muxer_write_video(SRMuxer *muxer, const uint8_t *rgba_data,
+                             int stride, const uint8_t *band_flags,
+                             uint64_t base_generation);
 
 /**
  * Write audio samples.

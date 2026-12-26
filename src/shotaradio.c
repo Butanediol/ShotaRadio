@@ -624,7 +624,9 @@ SRError sr_radio_run(SRRadio *radio) {
             sr_renderer_get_rgba(radio->renderer, &rgba_data, &stride);
 
             /* Write video frame */
-            SRError err = sr_muxer_write_video(radio->muxer, rgba_data, stride);
+            SRError err = sr_muxer_write_video(radio->muxer, rgba_data, stride,
+                                               radio->renderer->frame.band_flags,
+                                               radio->renderer->cache_generation);
             if (err != SR_OK) {
                 SR_LOG_ERROR("Failed to write video frame");
                 break;
